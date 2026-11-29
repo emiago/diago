@@ -100,9 +100,10 @@ func TestDiagoInviteCallerID(t *testing.T) {
 
 func TestDiagoTransportConfs(t *testing.T) {
 	type testCase = struct {
-		tran                    Transport
-		expectedContactHostPort string
-		expectedMediaHost       string
+		tran                     Transport
+		expectedContactHostPort  string
+		expectedContactTransport string
+		expectedMediaHost        string
 	}
 
 	doTest := func(tc testCase) {
@@ -125,6 +126,7 @@ func TestDiagoTransportConfs(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, tc.expectedContactHostPort, req.Contact().Address.HostPort())
+		assert.Equal(t, tc.expectedContactTransport, req.Contact().Address.UriParams.GetOr("transport", ""))
 		assert.Equal(t, tc.expectedMediaHost, connInfo.IP.String())
 	}
 
@@ -138,6 +140,23 @@ func TestDiagoTransportConfs(t *testing.T) {
 			},
 			expectedContactHostPort: "1.2.3.4:15060",
 			expectedMediaHost:       "1.2.3.4",
+		}
+
+		doTest(tc)
+	})
+
+	t.Run("ExternalTransport", func(t *testing.T) {
+		tc := testCase{
+			tran: Transport{
+				Transport:         "udp",
+				BindHost:          "127.0.0.111",
+				BindPort:          15060,
+				ExternalHost:      "1.2.3.4",
+				ExternalTransport: "tcp",
+			},
+			expectedContactHostPort:  "1.2.3.4:15060",
+			expectedContactTransport: "tcp",
+			expectedMediaHost:        "1.2.3.4",
 		}
 
 		doTest(tc)
