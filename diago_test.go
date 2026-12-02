@@ -203,6 +203,20 @@ func TestDiagoTransportConfs(t *testing.T) {
 		doTest(tc)
 	})
 
+	t.Run("LocalNetworksLocalHost", func(t *testing.T) {
+		tran := localNetworks
+		tran.LocalHost = "sip.example.com"
+
+		tc := testCase{
+			tran:                    tran,
+			recipient:               "10.1.2.3",
+			expectedContactHostPort: "sip.example.com:15060",
+			expectedMediaHost:       "127.0.0.111",
+		}
+
+		doTest(tc)
+	})
+
 	t.Run("LocalNetworksOtherPeer", func(t *testing.T) {
 		tc := testCase{
 			tran:                    localNetworks,

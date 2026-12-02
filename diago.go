@@ -69,14 +69,15 @@ type Transport struct {
 	// MediaExternalIP changes SDP IP, by default it tries to use external host if it is IP defined
 	MediaExternalIP net.IP
 
-	// LocalNetworks are networks reached without NAT. A dialog or
-	// registration with a peer in one of them advertises the bind address
-	// (the media bind IP and BindPort) in its Contact and SDP, rather than
-	// ExternalHost and MediaExternalIP, which stay for every other peer.
-	// An inbound dialog's peer is the address its INVITE came from; an
-	// outbound one's, or a registrar's, is the request URI host when it is
-	// an IP (hostnames are not resolved).
+	// LocalNetworks sets networks that are reached without NAT. For peers in these networks
+	// Contact and SDP will use bind IP and BindPort instead of ExternalHost and MediaExternalIP.
+	// Peer is source IP of INVITE for inbound, or request URI host for outbound and register.
+	// Hostnames are not resolved, so only IP will match.
 	LocalNetworks []netip.Prefix
+
+	// LocalHost sets Contact host for peers in LocalNetworks, instead of bind IP.
+	// Useful for TLS where peer verifies hostname. Media IP is not changed.
+	LocalHost string
 
 	// MediaSRTP offers SRTP. Values: 0-none, 1-sdes
 	MediaSRTP     int
@@ -765,10 +766,13 @@ func (tran *Transport) isLocal(peer string) bool {
 	return false
 }
 
-// localHost is the address a local peer reaches us at: the media bind
-// IP (the bind IP, or the interface IP when binding all interfaces),
-// else the bind host.
+// localHost is the address a local peer reaches us at: LocalHost, else
+// the media bind IP (the bind IP, or the interface IP when binding all
+// interfaces), else the bind host.
 func (tran *Transport) localHost() string {
+	if tran.LocalHost != "" {
+		return tran.LocalHost
+	}
 	if tran.mediaBindIP != nil {
 		return tran.mediaBindIP.String()
 	}
