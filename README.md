@@ -79,26 +79,50 @@ Please avoid following:
 ## Usage 
 
 Checkout more on [Getting started](https://emiago.github.io/diago/docs/getting_started/), but for quick view here is echotest (hello world) example.
-```go 
-ua, _ := sipgo.NewUA()
-dg := diago.NewDiago(ua)
+```go
+package main
 
-dg.Serve(ctx, func(inDialog *diago.DialogServerSession) {
-	inDialog.Trying() // 100 Trying
-	inDialog.Answer(); // Answer - 200 OK SDP
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
 
-	// Make sure file below exists in work dir
-	playfile, err := os.Open("demo-echotest.wav")
+	"github.com/emiago/diago"
+	"github.com/emiago/sipgo"
+)
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+
+	ua, _ := sipgo.NewUA()
+	dg := diago.NewDiago(ua)
+
+	err := dg.Serve(ctx, func(inDialog *diago.DialogServerSession) {
+		inDialog.Trying()                                  // 100 Trying
+		med, err := inDialog.Answer(diago.AnswerOptions{}) // Answer - 200 OK SDP
+		if err != nil {
+			fmt.Println("Failed to answer", err)
+			return
+		}
+
+		// Make sure file below exists in work dir
+		playfile, err := os.Open("demo-echotest.wav")
+		if err != nil {
+			fmt.Println("Failed to open file", err)
+			return
+		}
+		defer playfile.Close()
+
+		// Create playback and play file.
+		pb, _ := med.PlaybackCreate()
+		if _, err := pb.Play(playfile, "audio/wav"); err != nil {
+			fmt.Println("Playing failed", err)
+		}
+	})
 	if err != nil {
-		fmt.Println("Failed to open file", err)
-		return
-	}
-	defer playfile.Close()
-
-	// Create playback and play file.
-	pb, _ := inDialog.PlaybackCreate()
-	if err := pb.Play(playfile, "audio/wav"); err != nil {
-		fmt.Println("Playing failed", err)
+		fmt.Println("Serve failed", err)
 	}
 }
 ```
