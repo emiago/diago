@@ -17,25 +17,49 @@ Copy audio file from library `testdata/files/demo-echotest.wav`
 or change to whatever you want
 
 ```go
-ua, _ := sipgo.NewUA()
-dg := diago.NewDiago(ua)
+package main
 
-dg.Serve(ctx, func(inDialog *diago.DialogServerSession) {
-	inDialog.Trying() // Trying
-	inDialog.Answer(); // Answer
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
 
-	// Make sure file below exists in work dir
-	playfile, err := os.Open("demo-echotest.wav")
+	"github.com/emiago/diago"
+	"github.com/emiago/sipgo"
+)
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+
+	ua, _ := sipgo.NewUA()
+	dg := diago.NewDiago(ua)
+
+	err := dg.Serve(ctx, func(inDialog *diago.DialogServerSession) {
+		inDialog.Trying()                                  // 100 Trying
+		med, err := inDialog.Answer(diago.AnswerOptions{}) // Answer - 200 OK SDP
+		if err != nil {
+			fmt.Println("Failed to answer", err)
+			return
+		}
+
+		// Make sure file below exists in work dir
+		playfile, err := os.Open("demo-echotest.wav")
+		if err != nil {
+			fmt.Println("Failed to open file", err)
+			return
+		}
+		defer playfile.Close()
+
+		// Create playback and play file.
+		pb, _ := med.PlaybackCreate()
+		if _, err := pb.Play(playfile, "audio/wav"); err != nil {
+			fmt.Println("Playing failed", err)
+		}
+	})
 	if err != nil {
-		fmt.Println("Failed to open file", err)
-		return
-	}
-	defer playfile.Close()
-
-	// Create playback and play file.
-	pb, _ := inDialog.PlaybackCreate()
-	if err := pb.Play(playfile, "audio/wav"); err != nil {
-		fmt.Println("Playing failed", err)
+		fmt.Println("Serve failed", err)
 	}
 }
 ```
