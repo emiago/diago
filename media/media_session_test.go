@@ -596,21 +596,21 @@ func TestMediaSRTPRemoteKeyLifetime(t *testing.T) {
 	require.NoError(t, m2.Init())
 	t.Cleanup(func() { require.NoError(t, m2.Close()) })
 
-	offer := strings.Split(string(m1.LocalSDP()), "\r\n")
+	offer := strings.Split(string(m1.LocalSDP(false)), "\r\n")
 	foundCrypto := false
 	for i := range offer {
 		if strings.HasPrefix(offer[i], "a=crypto:") {
-			offer[i] += "|1"
+			offer[i] += "|2"
 			foundCrypto = true
 			break
 		}
 	}
 	require.True(t, foundCrypto)
-	require.NoError(t, m2.RemoteSDP([]byte(strings.Join(offer, "\r\n"))))
-	require.NoError(t, m1.RemoteSDP(m2.LocalSDP()))
+	require.NoError(t, m2.RemoteSDP([]byte(strings.Join(offer, "\r\n")), false))
+	require.NoError(t, m1.RemoteSDP(m2.LocalSDP(true), true))
 
-	require.Equal(t, uint64(1), m2.remoteCtxSRTP.currentPolicy.rtpLimit)
-	require.Equal(t, uint64(1), m2.remoteCtxSRTP.currentPolicy.rtcpLimit)
+	require.Equal(t, uint64(2), m2.remoteCtxSRTP.currentPolicy.rtpLimit)
+	require.Equal(t, uint64(2), m2.remoteCtxSRTP.currentPolicy.rtcpLimit)
 	require.NoError(t, m2.rtpConn.SetReadDeadline(time.Now().Add(time.Second)))
 	require.NoError(t, m2.rtcpConn.SetReadDeadline(time.Now().Add(time.Second)))
 
@@ -625,6 +625,7 @@ func TestMediaSRTPRemoteKeyLifetime(t *testing.T) {
 		Payload: []byte("SRTP lifetime"),
 	}
 	require.NoError(t, m1.WriteRTP(pkt))
+	require.NoError(t, m1.WriteRTP(pkt))
 	receivedRTP := rtp.Packet{}
 	_, err := m2.ReadRTP(make([]byte, RTPBufSize), &receivedRTP)
 	require.NoError(t, err)
@@ -634,20 +635,39 @@ func TestMediaSRTPRemoteKeyLifetime(t *testing.T) {
 	pkt.Timestamp += 160
 	require.NoError(t, m1.WriteRTP(pkt))
 	_, err = m2.ReadRTP(make([]byte, RTPBufSize), &receivedRTP)
+	require.NoError(t, err)
+	require.Equal(t, pkt.SequenceNumber, receivedRTP.SequenceNumber)
+
+	pkt.SequenceNumber++
+	pkt.Timestamp += 160
+	require.NoError(t, m1.WriteRTP(pkt))
+	_, err = m2.ReadRTP(make([]byte, RTPBufSize), &receivedRTP)
 	require.ErrorIs(t, err, ErrSRTPKeyLifetimeExceeded)
-	require.ErrorContains(t, err, "RTP after 1 packets")
+	require.ErrorContains(t, err, "RTP after 2 packets")
 
 	report := &rtcp.SenderReport{SSRC: 0xdeadbeef}
-	require.NoError(t, m1.WriteRTCP(report))
+	rawReport, err := report.Marshal()
+	require.NoError(t, err)
+	wireReport, err := m1.localCtxSRTP.EncryptRTCP(nil, rawReport, nil)
+	require.NoError(t, err)
+	for range 2 {
+		_, err = m1.WriteRTCPRaw(wireReport)
+		require.NoError(t, err)
+	}
 	receivedRTCP := make([]rtcp.Packet, 1)
 	n, err := m2.ReadRTCP(make([]byte, RTPBufSize), receivedRTCP)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 
 	require.NoError(t, m1.WriteRTCP(report))
+	n, err = m2.ReadRTCP(make([]byte, RTPBufSize), receivedRTCP)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	require.NoError(t, m1.WriteRTCP(report))
 	_, err = m2.ReadRTCP(make([]byte, RTPBufSize), receivedRTCP)
 	require.ErrorIs(t, err, ErrSRTPKeyLifetimeExceeded)
-	require.ErrorContains(t, err, "RTCP after 1 packets")
+	require.ErrorContains(t, err, "RTCP after 2 packets")
 }
 
 func TestMediaSessionRTPSymetric(t *testing.T) {

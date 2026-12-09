@@ -29,10 +29,11 @@ type sdesKeyParam struct {
 }
 
 type srtpInboundPolicy struct {
-	rtpLimit    uint64
-	rtcpLimit   uint64
-	rtpPackets  uint64
-	rtcpPackets uint64
+	rtpLimit       uint64
+	rtcpLimit      uint64
+	rtpPackets     uint64
+	rtcpPackets    uint64
+	replayRejected *bool
 }
 
 func newSRTPInboundPolicy(lifetime uint64) srtpInboundPolicy {
@@ -48,11 +49,9 @@ func newSRTPInboundPolicy(lifetime uint64) srtpInboundPolicy {
 }
 
 // Repeating an existing key must not reset its counters or extend its lifetime.
-func (p *srtpInboundPolicy) limitLifetime(lifetime uint64) {
-	if lifetime > 0 {
-		p.rtpLimit = min(p.rtpLimit, lifetime)
-		p.rtcpLimit = min(p.rtcpLimit, lifetime)
-	}
+func (p *srtpInboundPolicy) restrictTo(policy srtpInboundPolicy) {
+	p.rtpLimit = min(p.rtpLimit, policy.rtpLimit)
+	p.rtcpLimit = min(p.rtcpLimit, policy.rtcpLimit)
 }
 
 func (p *srtpInboundPolicy) checkRTP() error {
@@ -76,7 +75,7 @@ func parseSDESKeyParam(value string, profile srtp.ProtectionProfile) (sdesKeyPar
 
 	method, keyInfo, ok := strings.Cut(value, ":")
 	if !ok || !strings.EqualFold(method, "inline") {
-		return sdesKeyParam{}, fmt.Errorf("unsupported SDES key method in %q", value)
+		return sdesKeyParam{}, errors.New("unsupported SDES key method")
 	}
 
 	keySaltEncoded := keyInfo
