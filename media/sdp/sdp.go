@@ -127,6 +127,9 @@ func (sd SessionDescription) ConnectionInformation() (ci ConnectionInformation, 
 		return ci, fmt.Errorf("Connection information does not exists")
 	}
 	fields := strings.Fields(v)
+	if len(fields) < 3 {
+		return ci, fmt.Errorf("sdp: expected at least 3 connection fields, got %d", len(fields))
+	}
 	ci.NetworkType = fields[0]
 	ci.AddressType = fields[1]
 	addr := strings.Split(fields[2], "/")
