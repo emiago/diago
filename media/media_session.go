@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,6 +60,11 @@ var (
 	// 0 (Default) - answerer prefers offerer order recomended by rfc
 	// 1 - answerer prefers local order
 	SDPCodecPreferLocalOrder int = 0
+
+	RTPInactivityDuration time.Duration
+
+	// errors
+	ErrRTPInactivity = errors.New("RTP Inactivity detected")
 )
 
 // RTPDebugTracer sets the tracer used when RTPDebug is enabled.
@@ -178,6 +184,8 @@ type MediaSession struct {
 	// ReadRTPFromAddr is set after Read operation. NOT THREAD SAFE and should be only used together with Read
 	// It can be used to validate source of RTP packet
 	ReadRTPFromAddr net.Addr
+	// readRTPTime set time of received packet
+	readRTPTime time.Time
 	// remoteProto is the media protocol from the remote SDP offer (e.g. "RTP/AVP", "RTP/SAVP")
 	remoteProto string
 
@@ -273,26 +281,43 @@ func (s *MediaSession) InitWithSDP(localSDP []byte) error {
 }
 
 func (s *MediaSession) StopRTP(rw int8, dur time.Duration) error {
-	t := time.Now().Add(dur)
-	if rw&1 > 0 {
-		//Read stop
-		return s.rtpConn.SetReadDeadline(t)
+	inactivity := RTPInactivityDuration
+	deadline := time.Now().Add(dur)
+	switch rw & 3 {
+	case 1:
+		if inactivity > 0 && dur >= inactivity {
+			return fmt.Errorf("RTP read stop duration %s must be shorter than inactivity duration %s", dur, inactivity)
+		}
+		return s.rtpConn.SetReadDeadline(deadline)
+	case 2:
+		return s.rtpConn.SetWriteDeadline(deadline)
+	default:
+		if inactivity > 0 && dur >= inactivity {
+			return fmt.Errorf("RTP read stop duration %s must be shorter than inactivity duration %s", dur, inactivity)
+		}
+		if err := s.rtpConn.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+		return s.rtpConn.SetReadDeadline(deadline)
 	}
-	if rw&2 > 0 {
-		//Write stop
-		return s.rtpConn.SetWriteDeadline(t)
-	}
-	return s.rtpConn.SetDeadline(t)
 }
 
 func (s *MediaSession) StartRTP(rw int8) error {
-	if rw&1 > 0 {
-		return s.rtpConn.SetReadDeadline(time.Time{})
+	var readDeadline time.Time
+	if RTPInactivityDuration > 0 {
+		readDeadline = time.Now().Add(RTPInactivityDuration)
 	}
-	if rw&2 > 0 {
+	switch rw & 3 {
+	case 1:
+		return s.rtpConn.SetReadDeadline(readDeadline)
+	case 2:
 		return s.rtpConn.SetWriteDeadline(time.Time{})
+	default:
+		if err := s.rtpConn.SetWriteDeadline(time.Time{}); err != nil {
+			return err
+		}
+		return s.rtpConn.SetReadDeadline(readDeadline)
 	}
-	return s.rtpConn.SetDeadline(time.Time{})
 }
 
 // Fork is special call to be used in case when there is session update
@@ -895,7 +920,7 @@ func (m *MediaSession) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 		return 0, io.ErrShortBuffer
 	}
 
-	n, from, err := m.rtpConn.ReadFrom(buf)
+	n, from, err := m.readFromRTP(buf)
 	if err != nil {
 		return 0, err
 	}
@@ -952,6 +977,35 @@ func (m *MediaSession) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 	}
 
 	return n, err
+}
+
+func (m *MediaSession) readFromRTP(buf []byte) (n int, from net.Addr, err error) {
+	for {
+		n, from, err = m.rtpConn.ReadFrom(buf)
+		now := time.Now()
+		if err != nil {
+			//
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				// Now check do we monitor RTP activity
+				if RTPInactivityDuration > 0 {
+					if now.Sub(m.readRTPTime) < RTPInactivityDuration {
+						// Rearm
+						m.rtpConn.SetReadDeadline(now.Add(RTPInactivityDuration))
+						continue
+					}
+
+					// RTP Inactivity detected
+					err = errors.Join(err, ErrRTPInactivity)
+					return
+				}
+			}
+			return
+		}
+		m.readRTPTime = now
+		break
+	}
+
+	return n, from, nil
 }
 
 // return parsed rtp

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -873,4 +874,23 @@ func TestMediaSessionFormatParameterDefaults(t *testing.T) {
 		require.Contains(t, body, "a=fmtp:126 "+wantEvents+"\r\n")
 		require.Equal(t, 2, strings.Count(body, "a=fmtp:"))
 	}
+}
+
+func TestMediaSessionReadRTPInactivity(t *testing.T) {
+	previous := RTPInactivityDuration
+	RTPInactivityDuration = 20 * time.Millisecond
+	t.Cleanup(func() { RTPInactivityDuration = previous })
+
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+
+	session := &MediaSession{rtpConn: conn}
+	require.NoError(t, session.StartRTP(1))
+
+	watchdog := time.AfterFunc(time.Second, func() { conn.Close() })
+	defer watchdog.Stop()
+	_, err = session.ReadRTP(make([]byte, RTPBufSize), &rtp.Packet{})
+	require.ErrorIs(t, err, ErrRTPInactivity, "an idle RTP read should expire before the watchdog closes the socket")
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 }
