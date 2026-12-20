@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/transport/v4/packetio"
+	"github.com/pion/transport/v5/packetio"
 )
 
 // webRTCPacketMux splits the single ICE connection into DTLS, SRTP and SRTCP
@@ -74,7 +74,7 @@ func (m *webRTCPacketMux) readLoop() {
 		default:
 			continue
 		}
-		if _, err = endpoint.buffer.Write(buf[:n]); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		if _, err = endpoint.buffer.Write(buf[:n], nil); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 			DefaultLogger().Warn("WebRTC packet mux dropped packet", "error", err)
 		}
 	}
@@ -89,7 +89,7 @@ func (m *webRTCPacketMux) Close() error {
 }
 
 func (e *webRTCMuxEndpoint) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, err := e.buffer.Read(p)
+	n, _, err := e.buffer.Read(p, nil)
 	var timeout net.Error
 	if errors.As(err, &timeout) && timeout.Timeout() {
 		err = os.ErrDeadlineExceeded

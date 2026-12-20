@@ -15,7 +15,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 )
 
@@ -249,6 +249,8 @@ func TestMediaSessionWebrtcPionBrowserPeer(t *testing.T) {
 	settingEngine.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settingEngine.SetIncludeLoopbackCandidate(true)
 	settingEngine.SetInterfaceFilter(testLoopbackInterface)
+	// Diago's single audio section leaves the sender SSRC out of the SDP.
+	settingEngine.SetHandleUndeclaredSSRCWithoutAnswer(true)
 	registry := &interceptor.Registry{}
 	require.NoError(t, webrtc.RegisterDefaultInterceptors(mediaEngine, registry))
 	api := webrtc.NewAPI(
@@ -325,23 +327,23 @@ func TestMediaSessionWebrtcPionBrowserPeer(t *testing.T) {
 		require.NoError(t, readErr)
 		require.Equal(t, payload, pkt.Payload)
 
-		type rtcpRead struct {
-			packets []rtcp.Packet
-			err     error
-		}
-		readRTCP := make(chan rtcpRead, 1)
-		go func() {
-			packets, _, readErr := remoteMedia.receiver.ReadRTCP()
-			readRTCP <- rtcpRead{packets: packets, err: readErr}
-		}()
-		select {
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case result := <-readRTCP:
-			require.NoError(t, result.err)
-			require.Len(t, result.packets, 2)
-			require.IsType(t, &rtcp.SenderReport{}, result.packets[0])
-			require.IsType(t, &rtcp.SourceDescription{}, result.packets[1])
+		// Pion delivers the packets inside a compound RTCP datagram separately.
+		deadline, _ := ctx.Deadline()
+		require.NoError(t, remoteMedia.receiver.SetReadDeadline(deadline))
+		var gotReport, gotDescription bool
+		for !gotReport || !gotDescription {
+			packets, _, err := remoteMedia.receiver.ReadRTCP()
+			require.NoError(t, err)
+			for _, packet := range packets {
+				switch packet := packet.(type) {
+				case *rtcp.SenderReport:
+					gotReport = packet.SSRC == pkt.SSRC || gotReport
+				case *rtcp.SourceDescription:
+					for _, chunk := range packet.Chunks {
+						gotDescription = chunk.Source == pkt.SSRC || gotDescription
+					}
+				}
+			}
 		}
 	}
 }
