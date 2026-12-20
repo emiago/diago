@@ -65,28 +65,40 @@ type MediaSessionWebrtc struct {
 
 	Config MediaSessionWebrtcConfig
 
-	mu              sync.Mutex
+	mu     sync.Mutex
+	ready  bool // Finalize installed the media contexts.
+	closed bool
+
+	// ICE credentials, candidates, and the transport shared by DTLS and media.
 	agent           *ice.Agent
 	localCandidates []ice.Candidate
 	localUfrag      string
 	localPwd        string
 	remoteUfrag     string
 	remotePwd       string
-	localSetup      string
-	codec           media.Codec
-	filterCodecs    []media.Codec
 	iceConn         *ice.Conn
 	mux             *webRTCPacketMux
-	dtlsConn        *dtls.Conn
-	localCtxSRTP    *srtp.Context
-	remoteCtxSRTP   *srtp.Context
-	ready           bool
-	closed          bool
-	readRTPTime     time.Time
-	readRTPStop     time.Time
-	writeRTPStop    time.Time
-	writeRTPBuf     []byte
+
+	// DTLS handshake and the negotiated setup role.
+	dtlsConn   *dtls.Conn
+	localSetup string
+
+	// SRTP contexts derived during Finalize.
+	localCtxSRTP  *srtp.Context
+	remoteCtxSRTP *srtp.Context
+
+	// Negotiated media settings.
+	codec        media.Codec
+	filterCodecs []media.Codec
+
+	// RTP read timing and the source of the last packet.
+	readRTPTime     time.Time // Start of the window or receipt of the latest valid RTP packet.
+	readRTPStop     time.Time // Explicit read stop, if scheduled.
 	readRTPFromAddr net.Addr
+
+	// Outbound RTP buffer and write stop time.
+	writeRTPStop time.Time
+	writeRTPBuf  []byte
 }
 
 // Init creates the ICE agent and waits for candidate gathering to finish. SIP

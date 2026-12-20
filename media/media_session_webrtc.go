@@ -80,38 +80,50 @@ type MediaSessionWebrtc struct {
 
 	Config MediaSessionWebrtcConfig
 
-	mu                         sync.Mutex
-	agent                      *ice.Agent
-	localCandidates            []ice.Candidate
-	localUfrag                 string
-	localPwd                   string
-	remoteUfrag                string
-	remotePwd                  string
+	mu     sync.Mutex
+	ready  bool // Finalize installed the media contexts.
+	closed bool
+
+	// ICE credentials, candidates, and the transport shared by DTLS and media.
+	agent            *ice.Agent
+	localCandidates  []ice.Candidate
+	localUfrag       string
+	localPwd         string
+	remoteUfrag      string
+	remotePwd        string
+	iceConn          *ice.Conn
+	mux              *webRTCPacketMux
+	onICEStateChange func(ice.ConnectionState)
+
+	// DTLS handshake and peer identity from SDP.
+	dtlsConn                   *dtls.Conn
 	remoteFingerprintAlgorithm string
 	remoteFingerprint          string
 	localSetup                 string
-	modePreference             string
-	codec                      Codec
-	filterCodecs               []Codec
-	iceConn                    *ice.Conn
-	mux                        *webRTCPacketMux
-	dtlsConn                   *dtls.Conn
-	localCtxSRTP               *srtp.Context
-	remoteCtxSRTP              *srtp.Context
-	localCtxSRTCP              *srtp.Context
-	remoteCtxSRTCP             *srtp.Context
-	rtcpReducedSize            bool
-	pendingCodecs              []Codec
-	pendingMode                string
-	pendingRTCPReducedSize     bool
-	ready                      bool
-	closed                     bool
-	readRTPTime                time.Time
-	readRTPStop                time.Time
-	writeRTPStop               time.Time
-	writeRTPBuf                []byte
-	writeRTCPBuf               []byte
-	onICEStateChange           func(ice.ConnectionState)
+
+	// SRTP and SRTCP contexts derived during Finalize.
+	localCtxSRTP   *srtp.Context
+	remoteCtxSRTP  *srtp.Context
+	localCtxSRTCP  *srtp.Context
+	remoteCtxSRTCP *srtp.Context
+
+	// Active media settings and changes staged by a re-offer.
+	modePreference         string
+	codec                  Codec
+	filterCodecs           []Codec
+	rtcpReducedSize        bool
+	pendingCodecs          []Codec
+	pendingMode            string
+	pendingRTCPReducedSize bool
+
+	// RTP read timing. The buffer wakes for either inactivity or an explicit stop.
+	readRTPTime time.Time // Start of the window or receipt of the latest valid RTP packet.
+	readRTPStop time.Time // Explicit read stop, if scheduled.
+
+	// Outbound packet buffers and the stop time for RTP writes.
+	writeRTPStop time.Time
+	writeRTPBuf  []byte
+	writeRTCPBuf []byte
 }
 
 // Fork creates a fresh WebRTC transport for a locally initiated ICE restart.
