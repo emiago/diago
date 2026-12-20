@@ -361,17 +361,11 @@ References: [RFC 7874](https://www.rfc-editor.org/rfc/rfc7874),
 [RFC 7587](https://www.rfc-editor.org/rfc/rfc7587),
 [RFC 8854](https://www.rfc-editor.org/rfc/rfc8854).
 
-## P2 — Consolidate duplicate implementations
+## P2 — Direct WebRTC package consolidation
 
-The `mediaweb` package substantially duplicates the direct implementation in
-`media`, increasing the chance that security and protocol fixes diverge.
-
-- [ ] Choose `media` as the canonical direct-WebRTC implementation, or document
-  why both packages must remain.
-- [ ] Deprecate/remove `mediaweb`, or turn it into thin aliases/adapters over the
-  canonical implementation.
-- [ ] Move shared SDP/ICE/DTLS/SRTP logic behind one tested implementation.
-- [ ] Add a migration note for users of the package being deprecated.
+The duplicate `mediaweb` package was removed. Use
+`github.com/emiago/diago/media` for `MediaSessionWebrtc`,
+`MediaSessionWebrtcConfig`, and `NewRTPSessionWebrtc`.
 
 ## Performance and reliability test plan
 
@@ -454,7 +448,6 @@ them as regression thresholds.
 5. Add re-INVITE and ICE-restart lifecycle support.
 6. Add RFC 8840 trickle ICE APIs and SIP INFO signaling with fallback.
 7. Expand the WebRTC codec profile and browser/coturn interoperability suite.
-8. Consolidate `mediaweb` with the canonical implementation.
 
 ## Completion gates
 
