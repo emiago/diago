@@ -32,6 +32,7 @@ func TestMediaSessionWebrtcICEAndSRTP(t *testing.T) {
 	}
 	offerer := newSession(media.DTLSConfig{Certificates: []tls.Certificate{testdata.ClientCertificate()}})
 	answerer := newSession(media.DTLSConfig{Certificates: []tls.Certificate{testdata.ServerCertificate()}})
+	answerer.Codecs = append(answerer.Codecs, media.CodecAudioOpus)
 	defer offerer.Close()
 	defer answerer.Close()
 
@@ -70,6 +71,11 @@ func TestMediaSessionWebrtcICEAndSRTP(t *testing.T) {
 	require.NoError(t, <-finalized)
 	require.NotEmpty(t, offerer.Laddr)
 	require.NotEmpty(t, offerer.Raddr)
+	require.Equal(t, []media.Codec{media.CodecAudioUlaw, media.CodecAudioAlaw, media.CodecAudioOpus}, answerer.Codecs)
+	require.Len(t, answerer.CommonCodecs(), 2)
+	activeSRTP := answerer.remoteCtxSRTP
+	require.NoError(t, answerer.Finalize(ctx))
+	require.Same(t, activeSRTP, answerer.remoteCtxSRTP)
 
 	offerRTPSession.RTCPReportInterval = 25 * time.Millisecond
 	answerRTPSession.RTCPReportInterval = 25 * time.Millisecond

@@ -134,7 +134,7 @@ func (s *RTPSessionWebrtc) WriteStats() RTPWriteStats {
 // counters. The generic RTPPacketReader can use RTPSessionWebrtc directly.
 func (s *RTPSessionWebrtc) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 	for {
-		n, err := s.Sess.ReadRTP(buf, pkt)
+		n, codecs, err := s.Sess.readRTP(buf, pkt)
 		if err != nil || n == 0 {
 			return n, err
 		}
@@ -146,7 +146,7 @@ func (s *RTPSessionWebrtc) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 		s.rtcpMU.Lock()
 		stats := &s.readStats
 		if stats.SSRC != pkt.SSRC || stats.PacketsCount == 0 {
-			codec, codecErr := webRTCRTPCodec(s.Sess.Codecs, pkt.PayloadType)
+			codec, codecErr := webRTCRTPCodec(codecs, pkt.PayloadType)
 			if codecErr != nil {
 				s.rtcpMU.Unlock()
 				return 0, codecErr
@@ -202,16 +202,15 @@ func (s *RTPSessionWebrtc) ReadRTPRaw(buf []byte) (int, error) {
 // WriteRTP encrypts through MediaSessionWebrtc and updates sender-report
 // counters only after the packet has been written successfully.
 func (s *RTPSessionWebrtc) WriteRTP(pkt *rtp.Packet) error {
-	mode := s.Sess.Mode
-	codecs := s.Sess.Codecs
+	mode, codecs, stop, buf := s.Sess.rtpWriteState()
 	if mode == "recvonly" || mode == "inactive" {
-		return s.Sess.WriteRTP(pkt)
+		return nil
 	}
 	codec, err := webRTCRTPCodec(codecs, pkt.PayloadType)
 	if err != nil {
 		return err
 	}
-	if err := s.Sess.WriteRTP(pkt); err != nil {
+	if err := s.Sess.writeRTP(pkt, stop, buf); err != nil {
 		return err
 	}
 
@@ -243,10 +242,7 @@ func (s *RTPSessionWebrtc) startMonitor() error {
 	if s.Sess == nil {
 		return fmt.Errorf("WebRTC RTP session has no media session")
 	}
-	s.Sess.mu.Lock()
-	ready := s.Sess.ready && s.Sess.mux != nil
-	s.Sess.mu.Unlock()
-	if !ready {
+	if s.Sess.localCtxSRTP == nil {
 		return fmt.Errorf("WebRTC media must be finalized before starting RTCP monitoring")
 	}
 
@@ -257,6 +253,9 @@ func (s *RTPSessionWebrtc) startMonitor() error {
 	}
 	if s.closed {
 		return errRTPSessionClosed
+	}
+	if err := s.Sess.mux.rtcp.SetReadDeadline(time.Time{}); err != nil {
+		return err
 	}
 	interval := s.RTCPReportInterval
 	if interval <= 0 {
@@ -327,15 +326,12 @@ func (s *RTPSessionWebrtc) close(wait bool) error {
 		close(s.rtcpClosed)
 	}
 	s.rtcpTimer.Stop()
+	monitorStarted := s.monitorRun
 	s.rtcpMU.Unlock()
 
 	var deadlineErr error
-	if s.Sess != nil {
-		s.Sess.mu.Lock()
-		if s.Sess.mux != nil {
-			deadlineErr = s.Sess.mux.rtcp.SetReadDeadline(time.Now())
-		}
-		s.Sess.mu.Unlock()
+	if monitorStarted {
+		deadlineErr = s.Sess.mux.rtcp.SetReadDeadline(time.Now())
 	}
 	if wait {
 		s.monitorWG.Wait()
@@ -351,12 +347,6 @@ func (s *RTPSessionWebrtc) MonitorClose() error { return s.close(true) }
 func (s *RTPSessionWebrtc) Close() error { return s.close(false) }
 
 func (s *RTPSessionWebrtc) readRTCP() error {
-	s.Sess.mu.Lock()
-	rtcpEndpoint := s.Sess.mux.rtcp
-	s.Sess.mu.Unlock()
-	if err := rtcpEndpoint.SetReadDeadline(time.Time{}); err != nil {
-		return err
-	}
 	buf := make([]byte, RTPBufSize)
 	pkts := make([]rtcp.Packet, 8)
 	for {

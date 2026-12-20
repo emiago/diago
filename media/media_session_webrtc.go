@@ -72,16 +72,19 @@ type MediaSessionWebrtcConfig struct {
 //     a local answer. It returns before connectivity checks finish.
 //   - Finalize waits for ICE, performs DTLS, verifies the SDP fingerprint and
 //     derives the SRTP keys. RTP must not be used before Finalize succeeds.
+//     The mux and contexts stay fixed for the lifetime of the transport.
 type MediaSessionWebrtc struct {
-	Laddr  string
-	Raddr  string
+	// ICE addresses are set during Finalize.
+	Laddr string
+	Raddr string
+
+	// Configure before SDP negotiation. Fork uses these original preferences.
 	Codecs []Codec
 	Mode   string
 
-	Config MediaSessionWebrtcConfig
+	Config MediaSessionWebrtcConfig // Set by Init.
 
 	mu     sync.Mutex
-	ready  bool // Finalize installed the media contexts.
 	closed bool
 
 	// ICE credentials, candidates, and the transport shared by DTLS and media.
@@ -107,14 +110,9 @@ type MediaSessionWebrtc struct {
 	localCtxSRTCP  *srtp.Context
 	remoteCtxSRTCP *srtp.Context
 
-	// Active media settings and changes staged by a re-offer.
-	modePreference         string
-	codec                  Codec
-	filterCodecs           []Codec
-	rtcpReducedSize        bool
-	pendingCodecs          []Codec
-	pendingMode            string
-	pendingRTCPReducedSize bool
+	// Active and staged media settings are protected by mu.
+	negotiated        webRTCNegotiatedMedia
+	pendingNegotiated webRTCNegotiatedMedia
 
 	// RTP read timing. The buffer wakes for either inactivity or an explicit stop.
 	readRTPTime time.Time // Start of the window or receipt of the latest valid RTP packet.
@@ -126,11 +124,15 @@ type MediaSessionWebrtc struct {
 	writeRTCPBuf []byte
 }
 
-// Fork creates a fresh WebRTC transport for a locally initiated ICE restart.
-// Codec and configuration slices are copied because SDP negotiation mutates the
-// session's codec list, while certificates and filters remain immutable config.
+type webRTCNegotiatedMedia struct {
+	mode            string
+	codecs          []Codec
+	codec           Codec
+	rtcpReducedSize bool
+}
+
+// Fork creates a fresh WebRTC transport using the original local preferences.
 func (m *MediaSessionWebrtc) Fork(ctx context.Context) (*MediaSessionWebrtc, error) {
-	m.mu.Lock()
 	conf := m.Config
 	conf.ICEURLs = slices.Clone(conf.ICEURLs)
 	conf.IPFamilies = slices.Clone(conf.IPFamilies)
@@ -139,22 +141,15 @@ func (m *MediaSessionWebrtc) Fork(ctx context.Context) (*MediaSessionWebrtc, err
 	conf.DTLS.Certificates = slices.Clone(conf.DTLS.Certificates)
 	conf.DTLS.SRTPProfiles = slices.Clone(conf.DTLS.SRTPProfiles)
 	conf.DTLS.EllipticCurves = slices.Clone(conf.DTLS.EllipticCurves)
-	codecs := slices.Clone(m.Codecs)
-	mode := m.Mode
-	modePreference := m.modePreference
-	onICEStateChange := m.onICEStateChange
-	m.mu.Unlock()
-
-	fork := &MediaSessionWebrtc{Codecs: codecs, Mode: mode, modePreference: modePreference}
-	if err := fork.Init(ctx, conf, onICEStateChange); err != nil {
+	fork := &MediaSessionWebrtc{Codecs: slices.Clone(m.Codecs), Mode: m.Mode}
+	if err := fork.Init(ctx, conf, m.onICEStateChange); err != nil {
 		return nil, err
 	}
 	return fork, nil
 }
 
-// Init creates the ICE agent and waits for candidate gathering to finish. SIP
-// offer/answer has no standard trickle-ICE exchange, so the SDP returned later
-// contains a complete candidate set and a=end-of-candidates.
+// Init creates the ICE agent and gathers the candidates for non-trickle SDP.
+// Call Init once per transport, before LocalSDP or RemoteSDP.
 func (m *MediaSessionWebrtc) Init(
 	ctx context.Context,
 	conf MediaSessionWebrtcConfig,
@@ -163,16 +158,13 @@ func (m *MediaSessionWebrtc) Init(
 	if len(onICEStateChange) > 1 {
 		return fmt.Errorf("only one ICE state handler can be configured")
 	}
-	m.mu.Lock()
 	if m.agent != nil {
-		m.mu.Unlock()
 		return fmt.Errorf("webrtc media session is already initialized")
 	}
 	m.Config = conf
 	if len(onICEStateChange) == 1 {
 		m.onICEStateChange = onICEStateChange[0]
 	}
-	m.mu.Unlock()
 
 	if len(conf.DTLS.Certificates) == 0 {
 		return fmt.Errorf("webrtc media session requires a DTLS certificate")
@@ -246,16 +238,16 @@ func (m *MediaSessionWebrtc) Init(
 		_ = agent.Close()
 		return &ICEError{Phase: ICEPhaseGathering, Err: fmt.Errorf("set ICE state handler: %w", err)}
 	}
-	gathered := make(chan struct{})
+	gathered := make(chan []ice.Candidate, 1)
+	var localCandidates []ice.Candidate
 	var gatherOnce sync.Once
+	// Pion delivers candidate notifications in order, ending with a nil candidate.
 	if err = agent.OnCandidate(func(candidate ice.Candidate) {
 		if candidate == nil {
-			gatherOnce.Do(func() { close(gathered) })
+			gatherOnce.Do(func() { gathered <- localCandidates })
 			return
 		}
-		m.mu.Lock()
-		m.localCandidates = append(m.localCandidates, candidate)
-		m.mu.Unlock()
+		localCandidates = append(localCandidates, candidate)
 	}); err != nil {
 		_ = agent.Close()
 		return &ICEError{Phase: ICEPhaseGathering, Err: fmt.Errorf("set candidate handler: %w", err)}
@@ -266,10 +258,14 @@ func (m *MediaSessionWebrtc) Init(
 		return &ICEError{Phase: ICEPhaseGathering, Err: fmt.Errorf("get local credentials: %w", err)}
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = agent.Close()
+		return net.ErrClosed
+	}
 	m.agent = agent
-	m.localUfrag = ufrag
-	m.localPwd = pwd
 	m.mu.Unlock()
+	m.localUfrag, m.localPwd = ufrag, pwd
 	m.notifyICEStateChange(ice.ConnectionStateNew)
 
 	if err = agent.GatherCandidates(); err != nil {
@@ -280,76 +276,67 @@ func (m *MediaSessionWebrtc) Init(
 	case <-ctx.Done():
 		_ = m.Close()
 		return &ICEError{Phase: ICEPhaseGathering, Err: ctx.Err()}
-	case <-gathered:
+	case candidates := <-gathered:
+		if len(candidates) != 0 {
+			m.localCandidates = candidates
+			return nil
+		}
 	}
-	m.mu.Lock()
-	count := len(m.localCandidates)
-	m.mu.Unlock()
-	if count == 0 {
-		_ = m.Close()
-		return &ICEError{Phase: ICEPhaseGathering, Err: fmt.Errorf("no local candidates matched the configured policy")}
-	}
-	return nil
+	_ = m.Close()
+	return &ICEError{Phase: ICEPhaseGathering, Err: fmt.Errorf("no local candidates matched the configured policy")}
 }
 
 func (m *MediaSessionWebrtc) notifyICEStateChange(state ice.ConnectionState) {
-	m.mu.Lock()
-	handler := m.onICEStateChange
-	m.mu.Unlock()
-	if handler != nil {
+	if handler := m.onICEStateChange; handler != nil {
 		handler(state)
 	}
 }
 
 func (m *MediaSessionWebrtc) Codec() Codec {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.codec.SampleRate != 0 {
-		return m.codec
+	codec := m.negotiated.codec
+	m.mu.Unlock()
+	if codec.SampleRate != 0 {
+		return codec
 	}
-	codec, _ := CodecAudioFromList(m.Codecs)
+	codec, _ = CodecAudioFromList(m.Codecs)
 	return codec
 }
 
 func (m *MediaSessionWebrtc) CommonCodecs() []Codec {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.filterCodecs)
+	codecs := m.negotiated.codecs
+	m.mu.Unlock()
+	return slices.Clone(codecs)
 }
 
-// LocalSDP returns a complete, non-trickle WebRTC SDP. answered controls the
-// DTLS setup attribute: an offer is actpass; an answer uses the role selected
-// while parsing the remote offer.
+// LocalSDP returns a complete, non-trickle WebRTC SDP after Init.
+// Pass false to create an offer, or true after RemoteSDP processes a remote offer.
 func (m *MediaSessionWebrtc) LocalSDP(_ context.Context, answered bool) ([]byte, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.agent == nil || len(m.localCandidates) == 0 {
+	if len(m.localCandidates) == 0 {
 		return nil, fmt.Errorf("webrtc media session is not initialized")
 	}
 	setup := "actpass"
+	m.mu.Lock()
+	settings := m.negotiated
 	if answered {
-		if m.localSetup == "" {
-			return nil, fmt.Errorf("remote WebRTC offer must be parsed before creating an answer")
-		}
 		setup = m.localSetup
-	} else {
-		m.modePreference = m.Mode
+		if len(m.pendingNegotiated.codecs) > 0 {
+			settings = m.pendingNegotiated
+		}
 	}
-	codecs := m.Codecs
-	if len(m.filterCodecs) > 0 {
-		codecs = m.filterCodecs
+	m.mu.Unlock()
+	if setup == "" {
+		return nil, fmt.Errorf("remote WebRTC offer must be parsed before creating an answer")
 	}
-	mode := m.Mode
-	rtcpReducedSize := m.rtcpReducedSize
-	if answered && len(m.pendingCodecs) > 0 {
-		codecs = m.pendingCodecs
-		mode = m.pendingMode
-		rtcpReducedSize = m.pendingRTCPReducedSize
+	codecs, mode, rtcpReducedSize := m.Codecs, m.Mode, false
+	if len(settings.codecs) > 0 {
+		codecs, mode, rtcpReducedSize = settings.codecs, settings.mode, settings.rtcpReducedSize
 	}
-	return m.localSDPLocked(codecs, setup, !answered || rtcpReducedSize, mode)
+	return m.localSDP(codecs, setup, !answered || rtcpReducedSize, mode)
 }
 
-func (m *MediaSessionWebrtc) localSDPLocked(codecs []Codec, setup string, includeRTCPReducedSize bool, mode string) ([]byte, error) {
+func (m *MediaSessionWebrtc) localSDP(codecs []Codec, setup string, includeRTCPReducedSize bool, mode string) ([]byte, error) {
 	fingerprint, err := dtlsSHA256Fingerprint(m.Config.DTLS.Certificates[0])
 	if err != nil {
 		return nil, fmt.Errorf("DTLS certificate fingerprint: %w", err)
@@ -422,9 +409,9 @@ func (m *MediaSessionWebrtc) localSDPLocked(codecs []Codec, setup string, includ
 	return []byte(strings.Join(lines, "\r\n")), nil
 }
 
-// RemoteSDP parses an answer when offered is true, otherwise it parses an
-// offer. Starting ICE here is non-blocking so a SIP answer can be sent before
-// the browser is required to complete connectivity checks.
+// RemoteSDP processes the peer's SDP after Init. Pass false for a remote offer,
+// or true for an answer to a local offer. ICE starts in the background so the
+// SIP offer/answer exchange can finish before Finalize waits for connectivity.
 func (m *MediaSessionWebrtc) RemoteSDP(_ context.Context, body []byte, offered bool) error {
 	var desc webrtcsdp.SessionDescription
 	if err := desc.Unmarshal(body); err != nil {
@@ -468,12 +455,9 @@ func (m *MediaSessionWebrtc) RemoteSDP(_ context.Context, body []byte, offered b
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	localCodecs := slices.Clone(m.Codecs)
-	m.mu.Unlock()
-	common := commonWebRTCCodecs(remoteCodecs, localCodecs)
+	common := commonWebRTCCodecs(remoteCodecs, m.Codecs)
 	if len(common) == 0 {
-		return fmt.Errorf("remote has no supported audio codec, remote=%v local=%v", remoteCodecs, localCodecs)
+		return fmt.Errorf("remote has no supported audio codec, remote=%v local=%v", remoteCodecs, m.Codecs)
 	}
 
 	remoteCandidates := make([]ice.Candidate, 0, 4)
@@ -524,8 +508,19 @@ func (m *MediaSessionWebrtc) RemoteSDP(_ context.Context, body []byte, offered b
 		localSetup = "active"
 	}
 
+	codec, _ := CodecAudioFromList(common)
+	settings := webRTCNegotiatedMedia{
+		mode:            negotiateMediaDirection(remoteMode, m.Mode),
+		codecs:          common,
+		codec:           codec,
+		rtcpReducedSize: remoteRTCPReducedSize,
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return net.ErrClosed
+	}
 	if m.agent == nil {
 		return fmt.Errorf("webrtc media session is not initialized")
 	}
@@ -551,13 +546,7 @@ func (m *MediaSessionWebrtc) RemoteSDP(_ context.Context, body []byte, offered b
 		// A subsequent offer/answer with unchanged ICE credentials continues the
 		// current ICE and DTLS transports. Stage only media-level state so a SIP
 		// failure can leave the active stream untouched.
-		m.pendingCodecs = slices.Clone(common)
-		localPreference := m.modePreference
-		if localPreference == "" {
-			localPreference = m.Mode
-		}
-		m.pendingMode = negotiateMediaDirection(remoteMode, localPreference)
-		m.pendingRTCPReducedSize = remoteRTCPReducedSize
+		m.pendingNegotiated = settings
 		return nil
 	}
 	for _, candidate := range remoteCandidates {
@@ -569,14 +558,6 @@ func (m *MediaSessionWebrtc) RemoteSDP(_ context.Context, body []byte, offered b
 	m.remotePwd = remotePwd
 	m.remoteFingerprintAlgorithm = fingerprintFields[0]
 	m.remoteFingerprint = fingerprintFields[1]
-	m.rtcpReducedSize = remoteRTCPReducedSize
-	m.filterCodecs = common
-	m.Codecs = slices.Clone(common)
-	m.codec, _ = CodecAudioFromList(common)
-	if m.modePreference == "" {
-		m.modePreference = m.Mode
-	}
-	m.Mode = negotiateMediaDirection(remoteMode, m.modePreference)
 
 	var conn *ice.Conn
 	if offered {
@@ -606,31 +587,27 @@ func (m *MediaSessionWebrtc) RemoteSDP(_ context.Context, body []byte, offered b
 	if err != nil {
 		return fmt.Errorf("create DTLS transport: %w", err)
 	}
-
+	m.negotiated = settings
 	return nil
 }
 
-// Finalize completes ICE first and DTLS second. This order is the central
-// WebRTC layering rule: ICE selects and maintains the network path; DTLS and
-// all encrypted media then travel only over that path.
+// Finalize completes ICE and DTLS and installs the media contexts.
+// Call it after the SDP exchange and wait for it to succeed before starting RTP or RTCP I/O.
 func (m *MediaSessionWebrtc) Finalize(ctx context.Context) error {
 	m.mu.Lock()
-	if m.ready {
-		if len(m.pendingCodecs) > 0 {
-			m.filterCodecs = m.pendingCodecs
-			m.Codecs = slices.Clone(m.pendingCodecs)
-			m.codec, _ = CodecAudioFromList(m.pendingCodecs)
-			m.Mode = m.pendingMode
-			m.rtcpReducedSize = m.pendingRTCPReducedSize
-			m.pendingCodecs = nil
-			m.pendingMode = ""
-			m.pendingRTCPReducedSize = false
+	if m.closed {
+		m.mu.Unlock()
+		return net.ErrClosed
+	}
+	if m.localCtxSRTP != nil {
+		if len(m.pendingNegotiated.codecs) > 0 {
+			m.negotiated = m.pendingNegotiated
+			m.pendingNegotiated = webRTCNegotiatedMedia{}
 		}
 		m.mu.Unlock()
 		return nil
 	}
-	agent := m.agent
-	dtlsConn := m.dtlsConn
+	agent, dtlsConn, localSetup := m.agent, m.dtlsConn, m.localSetup
 	m.mu.Unlock()
 	if agent == nil || dtlsConn == nil {
 		return fmt.Errorf("remote WebRTC SDP is not configured")
@@ -667,7 +644,7 @@ func (m *MediaSessionWebrtc) Finalize(ctx context.Context) error {
 	clientSalt := material[2*keyLen : 2*keyLen+saltLen]
 	serverSalt := material[2*keyLen+saltLen:]
 	// DTLS role, not ICE role, determines which half of the exporter is used.
-	if m.localSetup == "passive" {
+	if localSetup == "passive" {
 		clientKey, serverKey = serverKey, clientKey
 		clientSalt, serverSalt = serverSalt, clientSalt
 	}
@@ -689,11 +666,18 @@ func (m *MediaSessionWebrtc) Finalize(ctx context.Context) error {
 	}
 	pair, _ := agent.GetSelectedCandidatePair()
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return net.ErrClosed
+	}
+	if m.localCtxSRTP != nil {
+		m.mu.Unlock()
+		return nil
+	}
 	m.localCtxSRTP = localContext
 	m.remoteCtxSRTP = remoteContext
 	m.localCtxSRTCP = localRTCPContext
 	m.remoteCtxSRTCP = remoteRTCPContext
-	m.ready = true
 	if pair != nil {
 		m.Laddr = pair.Local.Address()
 		m.Raddr = pair.Remote.Address()
@@ -706,9 +690,7 @@ func (m *MediaSessionWebrtc) Finalize(ctx context.Context) error {
 // the active ICE, DTLS, SRTP or SRTCP transports.
 func (m *MediaSessionWebrtc) Rollback() {
 	m.mu.Lock()
-	m.pendingCodecs = nil
-	m.pendingMode = ""
-	m.pendingRTCPReducedSize = false
+	m.pendingNegotiated = webRTCNegotiatedMedia{}
 	m.mu.Unlock()
 }
 
@@ -824,39 +806,42 @@ func (m *MediaSessionWebrtc) readFromRTP(mux *webRTCPacketMux, buf []byte) (int,
 	}
 }
 
+// ReadRTP reads and decrypts one RTP packet. Call it after Finalize succeeds.
 func (m *MediaSessionWebrtc) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
+	n, _, err := m.readRTP(buf, pkt)
+	return n, err
+}
+
+func (m *MediaSessionWebrtc) readRTP(buf []byte, pkt *rtp.Packet) (int, []Codec, error) {
 	if len(buf) < RTPBufSize {
-		return 0, io.ErrShortBuffer
+		return 0, nil, io.ErrShortBuffer
 	}
-	m.mu.Lock()
-	mux, remoteContext, ready, mode := m.mux, m.remoteCtxSRTP, m.ready, m.Mode
-	m.mu.Unlock()
-	if !ready || mux == nil || remoteContext == nil {
-		return 0, fmt.Errorf("WebRTC media is not finalized")
-	}
-	n, _, err := m.readFromRTP(mux, buf)
+	n, _, err := m.readFromRTP(m.mux, buf)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	decrypted, err := remoteContext.DecryptRTP(buf, buf[:n], &pkt.Header)
+	decrypted, err := m.remoteCtxSRTP.DecryptRTP(buf, buf[:n], &pkt.Header)
 	if err != nil {
-		return n, fmt.Errorf("decrypt WebRTC SRTP: %w", err)
+		return n, nil, fmt.Errorf("decrypt WebRTC SRTP: %w", err)
 	}
 	n = len(decrypted)
 	if err = rtpUnmarshalPayload(decrypted, pkt); err != nil {
-		return n, fmt.Errorf("unmarshal WebRTC RTP: %w", err)
+		return n, nil, fmt.Errorf("unmarshal WebRTC RTP: %w", err)
 	}
+	m.mu.Lock()
+	mode, codecs := m.negotiated.mode, m.negotiated.codecs
 	if mode == sdp.ModeSendonly || mode == "inactive" {
-		return 0, nil
+		m.mu.Unlock()
+		return 0, nil, nil
 	}
 	if RTPInactivityDuration > 0 && pkt.Version == 2 {
-		m.mu.Lock()
 		m.readRTPTime = time.Now()
-		m.mu.Unlock()
 	}
-	return n, nil
+	m.mu.Unlock()
+	return n, codecs, nil
 }
 
+// ReadRTPRaw reads one encrypted RTP packet. Call it after Finalize succeeds.
 func (m *MediaSessionWebrtc) ReadRTPRaw(buf []byte) (int, error) {
 	if m.mux == nil {
 		return 0, fmt.Errorf("WebRTC RTP transport is not initialized")
@@ -865,32 +850,35 @@ func (m *MediaSessionWebrtc) ReadRTPRaw(buf []byte) (int, error) {
 	return n, err
 }
 
+// WriteRTP encrypts and sends an RTP packet. Call it after Finalize succeeds.
 func (m *MediaSessionWebrtc) WriteRTP(pkt *rtp.Packet) error {
-	m.mu.Lock()
-	if !m.ready || m.mux == nil || m.localCtxSRTP == nil {
-		m.mu.Unlock()
-		return fmt.Errorf("WebRTC media is not finalized")
-	}
-	if m.Mode == sdp.ModeRecvonly || m.Mode == "inactive" {
-		m.mu.Unlock()
+	mode, _, stop, buf := m.rtpWriteState()
+	if mode == sdp.ModeRecvonly || mode == "inactive" {
 		return nil
 	}
-	if stop := m.writeRTPStop; !stop.IsZero() && !time.Now().Before(stop) {
-		m.mu.Unlock()
-		return os.ErrDeadlineExceeded
-	}
-	if m.writeRTPBuf == nil {
+	return m.writeRTP(pkt, stop, buf)
+}
+
+func (m *MediaSessionWebrtc) rtpWriteState() (string, []Codec, time.Time, []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mode := m.negotiated.mode
+	if m.writeRTPBuf == nil && mode != sdp.ModeRecvonly && mode != "inactive" {
 		m.writeRTPBuf = make([]byte, RTPBufSize)
 	}
-	buf, localContext, mux := m.writeRTPBuf, m.localCtxSRTP, m.mux
-	m.mu.Unlock()
+	return mode, m.negotiated.codecs, m.writeRTPStop, m.writeRTPBuf
+}
 
+func (m *MediaSessionWebrtc) writeRTP(pkt *rtp.Packet, stop time.Time, buf []byte) error {
+	if !stop.IsZero() && !time.Now().Before(stop) {
+		return os.ErrDeadlineExceeded
+	}
 	n, err := pkt.MarshalTo(buf)
 	if err == nil {
 		var data []byte
-		data, err = localContext.EncryptRTP(buf, buf[:n], &pkt.Header)
+		data, err = m.localCtxSRTP.EncryptRTP(buf, buf[:n], &pkt.Header)
 		if err == nil {
-			n, err = mux.rtp.Write(data)
+			n, err = m.mux.rtp.Write(data)
 			if err == nil && n != len(data) {
 				err = io.ErrShortWrite
 			}
@@ -902,10 +890,8 @@ func (m *MediaSessionWebrtc) WriteRTP(pkt *rtp.Packet) error {
 	return nil
 }
 
+// ReadRTCP reads and decrypts RTCP packets. Call it after Finalize succeeds.
 func (m *MediaSessionWebrtc) ReadRTCP(buf []byte, pkts []rtcp.Packet) (int, error) {
-	if !m.ready || m.mux == nil || m.remoteCtxSRTCP == nil {
-		return 0, fmt.Errorf("WebRTC media is not finalized")
-	}
 	n, _, err := m.mux.rtcp.ReadFrom(buf)
 	if err != nil {
 		return 0, err
@@ -917,14 +903,11 @@ func (m *MediaSessionWebrtc) ReadRTCP(buf []byte, pkts []rtcp.Packet) (int, erro
 	return RTCPUnmarshal(data, pkts)
 }
 
+// WriteRTCP encrypts and sends an RTCP packet. Call it after Finalize succeeds.
 func (m *MediaSessionWebrtc) WriteRTCP(pkt rtcp.Packet) error {
 	data, err := pkt.Marshal()
 	if err != nil {
 		return err
-	}
-
-	if !m.ready || m.mux == nil || m.localCtxSRTCP == nil {
-		return fmt.Errorf("WebRTC media is not finalized")
 	}
 
 	needed := len(data) + 64

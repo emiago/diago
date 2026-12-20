@@ -1,0 +1,6 @@
+# Media session lifecycle
+
+- Treat exported `Mode` and `Codecs` as local configuration. Set them before SDP negotiation and leave them unchanged for the rest of the session. Use private negotiated direction and codec mappings for RTP and RTCP. `Fork` copies the configured preferences so an ICE restart can offer the original capabilities.
+- Call `Init` once per WebRTC transport and serialize initial SDP setup through `Finalize`. Hand off the finalized session to media goroutines through ordinary Go synchronization. Start RTP and RTCP I/O, including RTCP monitoring, after that handoff. The mux and SRTP contexts stay fixed for the lifetime of that transport. `Close` can overlap setup, so synchronize transport ownership and release the mutex before closing resources.
+- For an ICE restart, negotiate a fresh session through `Fork`. A re-offer with unchanged ICE credentials can publish new negotiated media settings while keeping the existing transport. Publish related settings together when the re-offer is committed.
+- Synchronize fields that change during media I/O, including RTP deadlines, shared SRTP contexts, and RTCP statistics. Keep the session mutex clear of blocking reads, writes, and cleanup. Serialize an RTP deadline change with its corresponding state update so inactivity rearming cannot overwrite an explicit stop.

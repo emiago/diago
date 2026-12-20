@@ -32,6 +32,7 @@ func TestMediaSessionWebrtcICEAndSRTP(t *testing.T) {
 	}
 	offerer := newSession(DTLSConfig{Certificates: []tls.Certificate{testdata.ClientCertificate()}})
 	answerer := newSession(DTLSConfig{Certificates: []tls.Certificate{testdata.ServerCertificate()}})
+	answerer.Codecs = append(answerer.Codecs, CodecAudioOpus)
 	defer offerer.Close()
 	defer answerer.Close()
 
@@ -163,16 +164,17 @@ func TestMediaSessionWebrtcICEAndSRTP(t *testing.T) {
 	// A browser re-offer without changed ICE credentials must retain the active
 	// ICE/DTLS/SRTP path. Direction changes are staged until Finalize (SIP ACK)
 	// and can be discarded without disturbing current media.
+	activeMux, activeSRTP := answerer.mux, answerer.remoteCtxSRTP
 	reoffer, err := offerer.LocalSDP(ctx, false)
 	require.NoError(t, err)
 	reoffer = []byte(strings.Replace(string(reoffer), "a=sendrecv\r\n", "a=sendonly\r\n", 1))
 	require.NoError(t, answerer.RemoteSDP(ctx, reoffer, false))
-	require.Equal(t, "sendrecv", answerer.Mode)
+	require.Equal(t, "sendrecv", answerer.negotiated.mode)
 	stagedAnswer, err := answerer.LocalSDP(ctx, true)
 	require.NoError(t, err)
 	require.Contains(t, string(stagedAnswer), "a=recvonly\r\n")
 	answerer.Rollback()
-	require.Equal(t, "sendrecv", answerer.Mode)
+	require.Equal(t, "sendrecv", answerer.negotiated.mode)
 
 	require.NoError(t, answerer.RemoteSDP(ctx, reoffer, false))
 	answer, err = answerer.LocalSDP(ctx, true)
@@ -180,8 +182,23 @@ func TestMediaSessionWebrtcICEAndSRTP(t *testing.T) {
 	require.NoError(t, offerer.RemoteSDP(ctx, answer, true))
 	require.NoError(t, offerer.Finalize(ctx))
 	require.NoError(t, answerer.Finalize(ctx))
-	require.Equal(t, "sendonly", offerer.Mode)
-	require.Equal(t, "recvonly", answerer.Mode)
+	require.Same(t, activeMux, answerer.mux)
+	require.Same(t, activeSRTP, answerer.remoteCtxSRTP)
+	require.Equal(t, "sendonly", offerer.negotiated.mode)
+	require.Equal(t, "recvonly", answerer.negotiated.mode)
+	require.Equal(t, "sendrecv", answerer.Mode)
+	require.Equal(t, []Codec{CodecAudioUlaw, CodecAudioAlaw, CodecAudioOpus}, answerer.Codecs)
+	require.Len(t, answerer.CommonCodecs(), 2)
+
+	fork, err := answerer.Fork(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fork.Close() })
+	require.Equal(t, answerer.Mode, fork.Mode)
+	require.Equal(t, answerer.Codecs, fork.Codecs)
+	newOffer, err := fork.LocalSDP(ctx, false)
+	require.NoError(t, err)
+	require.Contains(t, string(newOffer), "a=sendrecv\r\n")
+	require.Contains(t, string(newOffer), "a=rtpmap:96 opus/48000/2\r\n")
 
 	previousInactivity := RTPInactivityDuration
 	RTPInactivityDuration = 30 * time.Millisecond
