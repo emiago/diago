@@ -6,6 +6,7 @@ package mediaweb
 import (
 	"context"
 	"crypto/tls"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +122,38 @@ func TestMediaSessionWebrtcICEAndSRTP(t *testing.T) {
 		require.Equal(t, uint32(1), report.PacketCount)
 		require.Equal(t, uint32(len(payload)), report.OctetCount)
 	}
+
+	previousInactivity := media.RTPInactivityDuration
+	media.RTPInactivityDuration = 30 * time.Millisecond
+	t.Cleanup(func() { media.RTPInactivityDuration = previousInactivity })
+
+	watchdog := time.AfterFunc(time.Second, func() { _ = answerer.Close() })
+	defer watchdog.Stop()
+	require.NoError(t, answerer.StartRTP(1))
+	require.ErrorContains(t, answerer.StopRTP(1, media.RTPInactivityDuration), "must be shorter")
+	_, err = answerReader.Read(readBuf)
+	require.ErrorIs(t, err, media.ErrRTPInactivity)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+	require.NoError(t, answerer.StartRTP(1))
+	require.NoError(t, answerer.StopRTP(1, 0))
+	_, err = answerReader.Read(readBuf)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NotErrorIs(t, err, media.ErrRTPInactivity)
+
+	require.NoError(t, offerer.StopRTP(2, 0))
+	_, err = offerWriter.WriteSamples(payload, media.CodecAudioUlaw.SampleTimestamp(), true, media.CodecAudioUlaw.PayloadType)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NoError(t, offerRTPSession.MonitorClose())
+	require.NoError(t, offerer.WriteRTCP(&rtcp.ReceiverReport{SSRC: offerWriter.SSRC}))
+
+	require.NoError(t, offerer.StartRTP(2))
+	require.NoError(t, answerer.StartRTP(1))
+	_, err = offerWriter.WriteSamples(payload, media.CodecAudioUlaw.SampleTimestamp(), true, media.CodecAudioUlaw.PayloadType)
+	require.NoError(t, err)
+	n, err = answerReader.Read(readBuf)
+	require.NoError(t, err)
+	require.Equal(t, payload, readBuf[:n])
 }
 
 func TestMediaSessionWebrtcPionBrowserPeer(t *testing.T) {

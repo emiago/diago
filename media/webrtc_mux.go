@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -89,11 +90,19 @@ func (m *webRTCPacketMux) Close() error {
 
 func (e *webRTCMuxEndpoint) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, err := e.buffer.Read(p)
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		err = os.ErrDeadlineExceeded
+	}
 	return n, e.conn.RemoteAddr(), err
 }
 
-func (e *webRTCMuxEndpoint) WriteTo(p []byte, _ net.Addr) (int, error) {
+func (e *webRTCMuxEndpoint) Write(p []byte) (int, error) {
 	return e.conn.Write(p)
+}
+
+func (e *webRTCMuxEndpoint) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return e.Write(p)
 }
 
 func (e *webRTCMuxEndpoint) Close() error        { return e.buffer.Close() }

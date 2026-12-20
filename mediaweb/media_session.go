@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -81,6 +82,9 @@ type MediaSessionWebrtc struct {
 	remoteCtxSRTP   *srtp.Context
 	ready           bool
 	closed          bool
+	readRTPTime     time.Time
+	readRTPStop     time.Time
+	writeRTPStop    time.Time
 	writeRTPBuf     []byte
 	readRTPFromAddr net.Addr
 }
@@ -526,23 +530,96 @@ func (m *MediaSessionWebrtc) Close() error {
 	return errors.Join(muxErr, agentErr)
 }
 
-func (m *MediaSessionWebrtc) StartRTP(rw int8) error { return m.StopRTP(rw, 0) }
+func (m *MediaSessionWebrtc) StartRTP(rw int8) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mux == nil {
+		return fmt.Errorf("WebRTC RTP transport is not initialized")
+	}
+
+	mode := rw & 3
+	if mode != 2 {
+		now := time.Now()
+		var deadline time.Time
+		if inactivity := media.RTPInactivityDuration; inactivity > 0 {
+			deadline = now.Add(inactivity)
+		}
+		if err := m.mux.rtp.SetReadDeadline(deadline); err != nil {
+			return err
+		}
+		m.readRTPTime = now
+		m.readRTPStop = time.Time{}
+	}
+	if mode != 1 {
+		m.writeRTPStop = time.Time{}
+	}
+	return nil
+}
 
 func (m *MediaSessionWebrtc) StopRTP(rw int8, duration time.Duration) error {
 	m.mu.Lock()
-	mux := m.mux
-	m.mu.Unlock()
-	if mux == nil {
+	defer m.mu.Unlock()
+	if m.mux == nil {
 		return fmt.Errorf("WebRTC RTP transport is not initialized")
 	}
-	deadline := time.Time{}
-	if duration != 0 {
-		deadline = time.Now().Add(duration)
+
+	now := time.Now()
+	stop := now.Add(duration)
+	mode := rw & 3
+	if mode != 2 {
+		inactivity := media.RTPInactivityDuration
+		if inactivity > 0 && duration >= inactivity {
+			return fmt.Errorf("RTP read stop duration %s must be shorter than inactivity duration %s", duration, inactivity)
+		}
+		lastReceived := m.readRTPTime
+		if lastReceived.IsZero() {
+			lastReceived = now
+		}
+		deadline := stop
+		if inactivityDeadline := lastReceived.Add(inactivity); inactivity > 0 && inactivityDeadline.Before(stop) {
+			deadline = inactivityDeadline
+		}
+		if err := m.mux.rtp.SetReadDeadline(deadline); err != nil {
+			return err
+		}
+		m.readRTPTime = lastReceived
+		m.readRTPStop = stop
 	}
-	if rw&1 != 0 || rw == 0 {
-		return mux.rtp.SetReadDeadline(deadline)
+	if mode != 1 {
+		m.writeRTPStop = stop
 	}
 	return nil
+}
+
+func (m *MediaSessionWebrtc) readFromRTP(mux *webRTCPacketMux, buf []byte) (int, net.Addr, error) {
+	inactivity := media.RTPInactivityDuration
+	for {
+		n, from, err := mux.rtp.ReadFrom(buf)
+		if inactivity <= 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			return n, from, err
+		}
+
+		m.mu.Lock()
+		now := time.Now()
+		stop := m.readRTPStop
+		if !stop.IsZero() && !now.Before(stop) {
+			m.mu.Unlock()
+			return n, from, err
+		}
+		deadline := m.readRTPTime.Add(inactivity)
+		if !now.Before(deadline) {
+			m.mu.Unlock()
+			return n, from, errors.Join(err, media.ErrRTPInactivity)
+		}
+		if !stop.IsZero() && stop.Before(deadline) {
+			deadline = stop
+		}
+		err = mux.rtp.SetReadDeadline(deadline)
+		m.mu.Unlock()
+		if err != nil {
+			return 0, nil, err
+		}
+	}
 }
 
 func (m *MediaSessionWebrtc) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
@@ -555,7 +632,7 @@ func (m *MediaSessionWebrtc) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 	if !ready || mux == nil || remoteContext == nil {
 		return 0, fmt.Errorf("WebRTC media is not finalized")
 	}
-	n, from, err := mux.rtp.ReadFrom(buf)
+	n, from, err := m.readFromRTP(mux, buf)
 	if err != nil {
 		return 0, err
 	}
@@ -569,8 +646,12 @@ func (m *MediaSessionWebrtc) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 	}
 	m.mu.Lock()
 	m.readRTPFromAddr = from
+	receiving := mode != sdp.ModeSendonly && mode != "inactive"
+	if receiving && media.RTPInactivityDuration > 0 && pkt.Version == 2 {
+		m.readRTPTime = time.Now()
+	}
 	m.mu.Unlock()
-	if mode == sdp.ModeSendonly || mode == "inactive" {
+	if !receiving {
 		return 0, nil
 	}
 	return n, nil
@@ -597,6 +678,10 @@ func (m *MediaSessionWebrtc) WriteRTP(pkt *rtp.Packet) error {
 		m.mu.Unlock()
 		return nil
 	}
+	if stop := m.writeRTPStop; !stop.IsZero() && !time.Now().Before(stop) {
+		m.mu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
 	if m.writeRTPBuf == nil {
 		m.writeRTPBuf = make([]byte, media.RTPBufSize)
 	}
@@ -608,7 +693,7 @@ func (m *MediaSessionWebrtc) WriteRTP(pkt *rtp.Packet) error {
 		var data []byte
 		data, err = ctx.EncryptRTP(buf, buf[:n], &pkt.Header)
 		if err == nil {
-			n, err = mux.rtp.WriteTo(data, nil)
+			n, err = mux.rtp.Write(data)
 			if err == nil && n != len(data) {
 				err = io.ErrShortWrite
 			}
@@ -655,7 +740,7 @@ func (m *MediaSessionWebrtc) WriteRTCP(pkt rtcp.Packet) error {
 	if err != nil {
 		return fmt.Errorf("encrypt WebRTC SRTCP: %w", err)
 	}
-	n, err := mux.rtcp.WriteTo(data, nil)
+	n, err := mux.rtcp.Write(data)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
 	}
