@@ -617,6 +617,31 @@ func TestMediaSessionRTPSymetric(t *testing.T) {
 	assert.Greater(t, rtpLen, 0)
 }
 
+func TestMediaSessionReadRTPRawKeepsLearnedAddrOnError(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+	remote, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, remote.Close()) })
+
+	session := &MediaSession{rtpConn: conn, RTPNAT: RTPNATSymetric}
+	buf := make([]byte, RTPBufSize)
+
+	_, err = remote.WriteTo([]byte("packet"), conn.LocalAddr())
+	require.NoError(t, err)
+	_, err = session.ReadRTPRawDeadline(buf, time.Now().Add(time.Second))
+	require.NoError(t, err)
+	require.NotNil(t, session.learnedRTPFrom.Load())
+
+	// StopRTP interrupts a read the same way
+	_, err = session.ReadRTPRawDeadline(buf, time.Now())
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	learned := session.learnedRTPFrom.Load()
+	require.NotNil(t, learned, "a failed read must not drop the learned address")
+	assert.Equal(t, remote.LocalAddr().String(), learned.String())
+}
+
 func TestMediaSessionSDESRefresh(t *testing.T) {
 	newSession := func() *MediaSession {
 		return &MediaSession{
