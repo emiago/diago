@@ -1037,7 +1037,8 @@ func (m *MediaSession) readRTPParsed() (rtp.Packet, error) {
 func (m *MediaSession) ReadRTPRaw(buf []byte) (int, error) {
 	n, from, err := m.rtpConn.ReadFrom(buf)
 
-	if m.RTPNAT == 1 {
+	// from is nil on a failed read, and storing it would drop the learned address
+	if err == nil && m.RTPNAT == 1 {
 		addr, _ := from.(*net.UDPAddr)
 		m.learnedRTPFrom.Store(addr)
 	}
