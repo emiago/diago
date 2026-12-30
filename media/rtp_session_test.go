@@ -803,6 +803,42 @@ func (c *pipePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	return c.Conn.Write(p)
 }
 
+// TestSetRemoteAddrConcurrentWithRTCPMonitor reproduces emiago/diago#205: the RTCP
+// monitor started on 183 early media reads rtcpRaddr while WaitAnswer updates it.
+func TestSetRemoteAddrConcurrentWithRTCPMonitor(t *testing.T) {
+	rtpConn, rtpPeer := net.Pipe()
+	rtcpConn, rtcpPeer := net.Pipe()
+	t.Cleanup(func() {
+		_ = rtpConn.Close()
+		_ = rtpPeer.Close()
+		_ = rtcpConn.Close()
+		_ = rtcpPeer.Close()
+	})
+
+	sess := &MediaSession{
+		Codecs:   []Codec{CodecAudioUlaw},
+		Mode:     sdp.ModeSendrecv,
+		Laddr:    net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234},
+		rtpConn:  &pipePacketConn{Conn: rtpConn},
+		rtcpConn: &pipePacketConn{Conn: rtcpConn},
+	}
+	initial := net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000}
+	sess.SetRemoteAddr(&initial)
+
+	rtpSess := NewRTPSession(sess)
+	require.NoError(t, rtpSess.MonitorBackground())
+	t.Cleanup(func() { _ = rtpSess.MonitorClose() })
+
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		for port := 5000; port < 5200; port++ {
+			sess.SetRemoteAddr(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+		}
+	}
+	_ = rtcpPeer.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	_, _ = io.Copy(io.Discard, rtcpPeer)
+}
+
 func TestRTPSessionFork(t *testing.T) {
 	rtpConn, rtpPeer := net.Pipe()
 	rtcpConn, rtcpPeer := net.Pipe()
