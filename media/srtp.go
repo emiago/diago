@@ -12,9 +12,18 @@ import (
 	"github.com/pion/srtp/v3"
 )
 
+const (
+	maxSRTPKeyLifetime  uint64 = 1 << 48
+	maxSRTCPKeyLifetime uint64 = 1 << 31
+)
+
 type sdesKeyParam struct {
 	masterKey  []byte
 	masterSalt []byte
+}
+
+type srtpInboundPolicy struct {
+	replayRejected *bool
 }
 
 func parseSDESKeyParam(value string, profile srtp.ProtectionProfile) (sdesKeyParam, error) {

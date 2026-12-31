@@ -597,6 +597,7 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 	// Commit receive-key changes only after validating the offer.
 	var remoteTag int
 	var remoteKey sdesKeyID
+	var remotePolicy srtpInboundPolicy
 	var remoteContext *srtp.Context
 	for _, v := range attrs {
 		if strings.HasPrefix(v, "crypto:") {
@@ -629,7 +630,7 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 			}
 			keySalt := append(keyParam.masterKey, keyParam.masterSalt...)
 			remoteTag, remoteKey = tag, sha256.Sum256(keySalt)
-			remoteContext, err = srtp.CreateContext(keyParam.masterKey, keyParam.masterSalt, profile)
+			remoteContext, remotePolicy, err = newSDESReceiveContext(keyParam, profile)
 			if err != nil {
 				return fmt.Errorf("CreateContext failed: %w", err)
 			}
@@ -775,10 +776,10 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 
 	if remoteContext != nil {
 		if s.remoteCtxSRTP == nil {
-			s.remoteCtxSRTP = &srtpReceiver{current: remoteContext, currentKey: remoteKey}
+			s.remoteCtxSRTP = &srtpReceiver{current: remoteContext, currentKey: remoteKey, currentPolicy: remotePolicy}
 		} else {
 			addressChanged := !s.Raddr.IP.Equal(remoteAddr.IP) || s.Raddr.Port != remoteAddr.Port
-			if err := s.remoteCtxSRTP.updateKey(remoteContext, remoteKey, addressChanged); err != nil {
+			if err := s.remoteCtxSRTP.updateKey(remoteContext, remoteKey, remotePolicy, addressChanged); err != nil {
 				return err
 			}
 		}
@@ -914,23 +915,32 @@ func (m *MediaSession) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 		return 0, io.ErrShortBuffer
 	}
 
-	n, from, err := m.readFromRTP(buf)
-	if err != nil {
-		return 0, err
-	}
-
-	if m.remoteCtxSRTP != nil {
+	var n int
+	var from net.Addr
+	for {
+		var err error
+		n, from, err = m.readFromRTP(buf)
+		if err != nil {
+			return 0, err
+		}
+		if m.remoteCtxSRTP == nil {
+			break
+		}
 		decrypted, err := m.remoteCtxSRTP.DecryptRTP(buf, buf[:n], &pkt.Header)
+		if errors.Is(err, errSRTPReplay) {
+			continue
+		}
 		if err != nil {
 			return n, fmt.Errorf("Read SRTP Decrypt error: %w", err)
 		}
 		if len(decrypted) > len(buf) {
 			DefaultLogger().Warn("Growing Decrypted RTP buffer", "diff", len(decrypted)-len(buf))
 		}
+		buf, n = decrypted, len(decrypted)
+		break
+	}
 
-		buf = decrypted
-		n = len(decrypted)
-
+	if m.remoteCtxSRTP != nil {
 		// NOTE this is optimiation to avoid double unmarshaling RTP header
 		if err := rtpUnmarshalPayload(buf, pkt); err != nil {
 			return n, fmt.Errorf("rtp unmarshal failed: %w", err)
@@ -970,7 +980,7 @@ func (m *MediaSession) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 		return 0, nil
 	}
 
-	return n, err
+	return n, nil
 }
 
 func (m *MediaSession) readFromRTP(buf []byte) (n int, from net.Addr, err error) {
@@ -1046,17 +1056,26 @@ func (m *MediaSession) ReadRTPRawDeadline(buf []byte, t time.Time) (int, error) 
 // ReadRTCP is optimized reads and unmarshals RTCP packets. Buffers is only used for unmarshaling.
 // Caller needs to be aware of size this buffer and allign with MTU
 func (m *MediaSession) ReadRTCP(buf []byte, pkts []rtcp.Packet) (n int, err error) {
-	nn, from, err := m.ReadRTCPRaw(buf)
-	if err != nil {
-		return n, err
-	}
-	data := buf[:nn]
-
-	if m.remoteCtxSRTP != nil {
+	var from net.Addr
+	var data []byte
+	for {
+		var size int
+		size, from, err = m.ReadRTCPRaw(buf)
+		if err != nil {
+			return 0, err
+		}
+		data = buf[:size]
+		if m.remoteCtxSRTP == nil {
+			break
+		}
 		data, err = m.remoteCtxSRTP.DecryptRTCP(data, data, nil)
+		if errors.Is(err, errSRTPReplay) {
+			continue
+		}
 		if err != nil {
 			return 0, errors.Join(errRTCPFailedToUnmarshal, err)
 		}
+		break
 	}
 
 	n, err = RTCPUnmarshal(data, pkts)

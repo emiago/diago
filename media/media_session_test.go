@@ -585,6 +585,61 @@ func TestMediaSRTP(t *testing.T) {
 	}
 }
 
+func TestMediaSRTPReadSkipsReplays(t *testing.T) {
+	peer := MediaSession{
+		Laddr:  net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000},
+		Codecs: []Codec{CodecAudioAlaw}, Mode: sdp.ModeSendrecv,
+		SecureRTP: 1, SRTPAlg: SRTPProfileAes128CmHmacSha1_80,
+	}
+	receiver := MediaSession{
+		Codecs: peer.Codecs, Mode: peer.Mode,
+		SecureRTP: peer.SecureRTP, SRTPAlg: peer.SRTPAlg,
+	}
+	require.NoError(t, receiver.RemoteSDP(peer.LocalSDP(false), false))
+	withReplay := func(first, second []byte) *fakes.UDPConn {
+		return &fakes.UDPConn{
+			RAddr:  receiver.Raddr,
+			Reader: io.MultiReader(bytes.NewReader(first), bytes.NewReader(first), bytes.NewReader(second)),
+		}
+	}
+
+	t.Run("RTP", func(t *testing.T) {
+		encrypt := func(sequence uint16) []byte {
+			pkt := rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 8, SequenceNumber: sequence, SSRC: 42}, Payload: []byte("audio")}
+			raw, err := pkt.Marshal()
+			require.NoError(t, err)
+			wire, err := peer.localCtxSRTP.EncryptRTP(nil, raw, nil)
+			require.NoError(t, err)
+			return wire
+		}
+		receiver.rtpConn = withReplay(encrypt(1), encrypt(2))
+		buf, pkt := make([]byte, RTPBufSize), &rtp.Packet{}
+		for _, sequence := range []uint16{1, 2} {
+			_, err := receiver.ReadRTP(buf, pkt)
+			require.NoError(t, err)
+			require.Equal(t, sequence, pkt.SequenceNumber)
+		}
+	})
+
+	t.Run("RTCP", func(t *testing.T) {
+		encrypt := func(count uint32) []byte {
+			raw, err := (&rtcp.SenderReport{SSRC: 42, PacketCount: count}).Marshal()
+			require.NoError(t, err)
+			wire, err := peer.localCtxSRTP.EncryptRTCP(nil, raw, nil)
+			require.NoError(t, err)
+			return wire
+		}
+		receiver.rtcpConn = withReplay(encrypt(1), encrypt(2))
+		buf, pkts := make([]byte, RTPBufSize), make([]rtcp.Packet, 1)
+		for _, count := range []uint32{1, 2} {
+			n, err := receiver.ReadRTCP(buf, pkts)
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			require.Equal(t, count, pkts[0].(*rtcp.SenderReport).PacketCount)
+		}
+	})
+}
+
 func TestMediaSessionRTPSymetric(t *testing.T) {
 	session := &MediaSession{
 		Raddr:  net.UDPAddr{IP: net.IPv4(127, 1, 1, 1), Port: 1234},
