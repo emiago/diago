@@ -585,6 +585,162 @@ func TestMediaSRTP(t *testing.T) {
 	}
 }
 
+func TestMediaSRTPRemoteKeyLifetime(t *testing.T) {
+	oldPortStart, oldPortEnd := RTPPortStart, RTPPortEnd
+	RTPPortStart, RTPPortEnd = 0, 0
+	t.Cleanup(func() {
+		RTPPortStart, RTPPortEnd = oldPortStart, oldPortEnd
+	})
+
+	m1 := MediaSession{
+		Laddr:     net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+		Codecs:    []Codec{CodecAudioAlaw},
+		SecureRTP: 1,
+		SRTPAlg:   SRTPProfileAes128CmHmacSha1_80,
+		Mode:      sdp.ModeSendrecv,
+	}
+	require.NoError(t, m1.Init())
+	t.Cleanup(func() { require.NoError(t, m1.Close()) })
+
+	m2 := MediaSession{
+		Laddr:     net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+		Codecs:    []Codec{CodecAudioAlaw},
+		SecureRTP: 1,
+		SRTPAlg:   SRTPProfileAes128CmHmacSha1_80,
+		Mode:      sdp.ModeSendrecv,
+	}
+	require.NoError(t, m2.Init())
+	t.Cleanup(func() { require.NoError(t, m2.Close()) })
+
+	offer := strings.Split(string(m1.LocalSDP(false)), "\r\n")
+	foundCrypto := false
+	for i := range offer {
+		if strings.HasPrefix(offer[i], "a=crypto:") {
+			offer[i] += "|2"
+			foundCrypto = true
+			break
+		}
+	}
+	require.True(t, foundCrypto)
+	require.NoError(t, m2.RemoteSDP([]byte(strings.Join(offer, "\r\n")), false))
+	require.NoError(t, m1.RemoteSDP(m2.LocalSDP(true), true))
+
+	require.Equal(t, uint64(2), m2.remoteCtxSRTP.currentPolicy.rtpLimit)
+	require.Equal(t, uint64(2), m2.remoteCtxSRTP.currentPolicy.rtcpLimit)
+	require.NoError(t, m2.rtpConn.SetReadDeadline(time.Now().Add(time.Second)))
+	require.NoError(t, m2.rtcpConn.SetReadDeadline(time.Now().Add(time.Second)))
+
+	pkt := &rtp.Packet{
+		Header: rtp.Header{
+			Version:        2,
+			PayloadType:    8,
+			SequenceNumber: 1,
+			Timestamp:      160,
+			SSRC:           0xdeadbeef,
+		},
+		Payload: []byte("SRTP lifetime"),
+	}
+	require.NoError(t, m1.WriteRTP(pkt))
+	require.NoError(t, m1.WriteRTP(pkt))
+	receivedRTP := rtp.Packet{}
+	_, err := m2.ReadRTP(make([]byte, RTPBufSize), &receivedRTP)
+	require.NoError(t, err)
+	assert.Equal(t, pkt.Payload, receivedRTP.Payload)
+
+	pkt.SequenceNumber++
+	pkt.Timestamp += 160
+	require.NoError(t, m1.WriteRTP(pkt))
+	_, err = m2.ReadRTP(make([]byte, RTPBufSize), &receivedRTP)
+	require.NoError(t, err)
+	require.Equal(t, pkt.SequenceNumber, receivedRTP.SequenceNumber)
+
+	pkt.SequenceNumber++
+	pkt.Timestamp += 160
+	require.NoError(t, m1.WriteRTP(pkt))
+	_, err = m2.ReadRTP(make([]byte, RTPBufSize), &receivedRTP)
+	require.ErrorIs(t, err, ErrSRTPKeyLifetimeExceeded)
+	require.ErrorContains(t, err, "RTP after 2 packets")
+
+	report := &rtcp.SenderReport{SSRC: 0xdeadbeef}
+	rawReport, err := report.Marshal()
+	require.NoError(t, err)
+	wireReport, err := m1.localCtxSRTP.EncryptRTCP(nil, rawReport, nil)
+	require.NoError(t, err)
+	for range 2 {
+		_, err = m1.WriteRTCPRaw(wireReport)
+		require.NoError(t, err)
+	}
+	receivedRTCP := make([]rtcp.Packet, 1)
+	n, err := m2.ReadRTCP(make([]byte, RTPBufSize), receivedRTCP)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	require.NoError(t, m1.WriteRTCP(report))
+	n, err = m2.ReadRTCP(make([]byte, RTPBufSize), receivedRTCP)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	require.NoError(t, m1.WriteRTCP(report))
+	_, err = m2.ReadRTCP(make([]byte, RTPBufSize), receivedRTCP)
+	require.ErrorIs(t, err, ErrSRTPKeyLifetimeExceeded)
+	require.ErrorContains(t, err, "RTCP after 2 packets")
+}
+
+func TestMediaSRTPReadSkipsReplays(t *testing.T) {
+	peer := MediaSession{
+		Laddr:  net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000},
+		Codecs: []Codec{CodecAudioAlaw}, Mode: sdp.ModeSendrecv,
+		SecureRTP: 1, SRTPAlg: SRTPProfileAes128CmHmacSha1_80,
+	}
+	receiver := MediaSession{
+		Codecs: peer.Codecs, Mode: peer.Mode,
+		SecureRTP: peer.SecureRTP, SRTPAlg: peer.SRTPAlg,
+	}
+	require.NoError(t, receiver.RemoteSDP(peer.LocalSDP(false), false))
+	withReplay := func(first, second []byte) *fakes.UDPConn {
+		return &fakes.UDPConn{
+			RAddr:  receiver.Raddr,
+			Reader: io.MultiReader(bytes.NewReader(first), bytes.NewReader(first), bytes.NewReader(second)),
+		}
+	}
+
+	t.Run("RTP", func(t *testing.T) {
+		encrypt := func(sequence uint16) []byte {
+			pkt := rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 8, SequenceNumber: sequence, SSRC: 42}, Payload: []byte("audio")}
+			raw, err := pkt.Marshal()
+			require.NoError(t, err)
+			wire, err := peer.localCtxSRTP.EncryptRTP(nil, raw, nil)
+			require.NoError(t, err)
+			return wire
+		}
+		receiver.rtpConn = withReplay(encrypt(1), encrypt(2))
+		buf, pkt := make([]byte, RTPBufSize), &rtp.Packet{}
+		for _, sequence := range []uint16{1, 2} {
+			_, err := receiver.ReadRTP(buf, pkt)
+			require.NoError(t, err)
+			require.Equal(t, sequence, pkt.SequenceNumber)
+		}
+	})
+
+	t.Run("RTCP", func(t *testing.T) {
+		encrypt := func(count uint32) []byte {
+			raw, err := (&rtcp.SenderReport{SSRC: 42, PacketCount: count}).Marshal()
+			require.NoError(t, err)
+			wire, err := peer.localCtxSRTP.EncryptRTCP(nil, raw, nil)
+			require.NoError(t, err)
+			return wire
+		}
+		receiver.rtcpConn = withReplay(encrypt(1), encrypt(2))
+		buf, pkts := make([]byte, RTPBufSize), make([]rtcp.Packet, 1)
+		for _, count := range []uint32{1, 2} {
+			n, err := receiver.ReadRTCP(buf, pkts)
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			require.Equal(t, count, pkts[0].(*rtcp.SenderReport).PacketCount)
+		}
+	})
+}
+
 func TestMediaSessionRTPSymetric(t *testing.T) {
 	session := &MediaSession{
 		Raddr:  net.UDPAddr{IP: net.IPv4(127, 1, 1, 1), Port: 1234},
@@ -734,6 +890,10 @@ func TestMediaSessionSDESRekey(t *testing.T) {
 	_, err := receiver.remoteCtxSRTP.DecryptRTP(nil, encrypted, nil)
 	require.Error(t, err, "the previous key must expire after the grace period")
 	check(latest, 21)
+
+	retired := refresh.Fork()
+	require.ErrorContains(t, retired.RemoteSDP(next.LocalSDP(false), false), "already retired")
+	require.Nil(t, receiver.remoteCtxSRTP.pending)
 
 	rejected := refresh.Fork()
 	require.Error(t, rejected.RemoteSDP(bytes.ReplaceAll(offer, []byte("inline:"), []byte("inline:!")), false))
