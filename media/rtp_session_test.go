@@ -926,3 +926,54 @@ func TestRTPSessionSourceLockProtection(t *testing.T) {
 
 	assert.Equal(t, uint16(4), pkt.SequenceNumber)
 }
+
+func TestRTPSessionNATFollow(t *testing.T) {
+	const ssrc uint32 = 1234
+	readRTP := func(t *testing.T, s *RTPSession, from net.UDPAddr, seq uint16) {
+		t.Helper()
+		pkt := rtp.Packet{
+			Header:  rtp.Header{Version: 2, PayloadType: CodecAudioUlaw.PayloadType, SequenceNumber: seq, SSRC: ssrc},
+			Payload: []byte{1},
+		}
+		data, err := pkt.Marshal()
+		require.NoError(t, err)
+		conn := s.Sess.rtpConn.(*fakes.UDPConn)
+		conn.ExpectAddr(from)
+		conn.Reader = bytes.NewReader(data)
+		_, err = s.ReadRTP(make([]byte, RTPBufSize), &rtp.Packet{})
+		require.NoError(t, err)
+	}
+
+	newSession := func(t *testing.T) *RTPSession {
+		t.Helper()
+		s := fakeSession(9876, 1234, nil, io.Discard, nil, io.Discard)
+		s.Sess.RTPNAT = RTPNATFollow
+		t.Cleanup(s.rtcpTicker.Stop)
+		readRTP(t, s, s.Sess.Raddr, 1)
+		return s
+	}
+
+	t.Run("RTP follows the stream to a new port", func(t *testing.T) {
+		s := newSession(t)
+		remapped := net.UDPAddr{IP: s.Sess.Raddr.IP, Port: 2234}
+		var received bytes.Buffer
+		s.Sess.rtpConn.(*fakes.UDPConn).Writers[remapped.String()] = &received
+		readRTP(t, s, remapped, 2)
+
+		data := []byte{1, 2, 3}
+		_, err := s.Sess.WriteRTPRaw(data)
+		require.NoError(t, err)
+		require.Equal(t, data, received.Bytes())
+	})
+
+	t.Run("RTCP follows a report from the stream", func(t *testing.T) {
+		s := newSession(t)
+		remapped := net.UDPAddr{IP: s.Sess.Raddr.IP, Port: 2235}
+		var received bytes.Buffer
+		s.Sess.rtcpConn.(*fakes.UDPConn).Writers[remapped.String()] = &received
+		s.followRTCP([]rtcp.Packet{&rtcp.ReceiverReport{SSRC: ssrc}}, &remapped)
+
+		require.NoError(t, s.Sess.WriteRTCP(&rtcp.ReceiverReport{SSRC: ssrc}))
+		require.NotEmpty(t, received.Bytes())
+	})
+}
