@@ -33,6 +33,10 @@ var (
 type Codec struct {
 	Name        string
 	PayloadType uint8
+
+	payloadTypeRecv    uint8
+	hasPayloadTypeRecv bool // Set when the peer answers with a different payload type.
+
 	SampleRate  uint32
 	SampleDur   time.Duration
 	NumChannels int // 1 or 2
@@ -42,15 +46,13 @@ type Codec struct {
 
 	// FMTPMatcher reports whether two sets of format parameters are compatible.
 	FMTPMatcher func(fmtp, other string) bool
-
-	payloadTypeRecv *uint8 // Only set for asymmetric negotiated payload mappings.
 }
 
 // PayloadTypeRecv returns the receive payload type of a negotiated codec.
 // It equals PayloadType unless the peer answered with a different mapping.
 func (c Codec) PayloadTypeRecv() uint8 {
-	if c.payloadTypeRecv != nil {
-		return *c.payloadTypeRecv
+	if c.hasPayloadTypeRecv {
+		return c.payloadTypeRecv
 	}
 	return c.PayloadType
 }
@@ -61,9 +63,10 @@ func (c Codec) negotiatePayloadType(remote Codec, answerer bool) Codec {
 	if c.FMTP == "" {
 		c.FMTP = remote.FMTP
 	}
-	c.payloadTypeRecv = nil
-	if !answerer && localPayloadType != remote.PayloadType {
-		c.payloadTypeRecv = &localPayloadType
+	c.payloadTypeRecv = 0
+	c.hasPayloadTypeRecv = !answerer && localPayloadType != remote.PayloadType
+	if c.hasPayloadTypeRecv {
+		c.payloadTypeRecv = localPayloadType
 	}
 	return c
 }
