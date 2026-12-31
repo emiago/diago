@@ -628,6 +628,7 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 			if err != nil {
 				return err
 			}
+			// Lifetime syntax is metadata, not a new encryption key.
 			keySalt := append(keyParam.masterKey, keyParam.masterSalt...)
 			remoteTag, remoteKey = tag, sha256.Sum256(keySalt)
 			remoteContext, remotePolicy, err = newSDESReceiveContext(keyParam, profile)

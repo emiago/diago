@@ -39,7 +39,8 @@ func (d srtpReplayDetector) Check(index uint64) (func() bool, bool) {
 }
 
 func newSDESReceiveContext(param sdesKeyParam, profile srtp.ProtectionProfile) (*srtp.Context, srtpInboundPolicy, error) {
-	policy := srtpInboundPolicy{replayRejected: new(bool)}
+	policy := newSRTPInboundPolicy(param.lifetime)
+	policy.replayRejected = new(bool)
 	rtpDetector := func() replaydetector.ReplayDetector {
 		return srtpReplayDetector{replaydetector.New(srtpReplayWindow, maxSRTPKeyLifetime-1), policy.replayRejected}
 	}
@@ -68,7 +69,7 @@ type srtpReceiver struct {
 }
 
 func newSRTPReceiver(ctx *srtp.Context) *srtpReceiver {
-	return &srtpReceiver{current: ctx}
+	return &srtpReceiver{current: ctx, currentPolicy: newSRTPInboundPolicy(0)}
 }
 
 // updateKey serializes negotiation with receive-side key promotion.
@@ -80,15 +81,22 @@ func (r *srtpReceiver) updateKey(ctx *srtp.Context, key sdesKeyID, policy srtpIn
 	if _, retired := r.retiredKeys[key]; retired {
 		return errors.New("SDES key was already retired")
 	}
-	if key == r.currentKey || (r.pending != nil && key == r.pendingKey) {
-		if addressChanged {
-			return errors.New("SDES address change requires a new key")
-		}
+	var existing *srtpInboundPolicy
+	switch {
+	case key == r.currentKey:
+		existing = &r.currentPolicy
+	case r.pending != nil && key == r.pendingKey:
+		existing = &r.pendingPolicy
+	default:
+		r.pending, r.pendingKey = ctx, key
+		r.pendingPolicy = policy
+		r.pendingUntil = now.Add(srtpRekeyPendingPeriod)
 		return nil
 	}
-	r.pending, r.pendingKey = ctx, key
-	r.pendingPolicy = policy
-	r.pendingUntil = now.Add(srtpRekeyPendingPeriod)
+	if addressChanged {
+		return errors.New("SDES address change requires a new key")
+	}
+	existing.restrictTo(policy)
 	return nil
 }
 
@@ -116,13 +124,29 @@ func (r *srtpReceiver) expire(now time.Time) {
 
 func (r *srtpReceiver) DecryptRTP(dst, encrypted []byte, header *rtp.Header) ([]byte, error) {
 	return r.decrypt(encrypted, func(ctx *srtp.Context, data []byte) ([]byte, error) {
-		return ctx.DecryptRTP(dst, data, header)
+		policy := r.policy(ctx)
+		if err := policy.checkRTP(); err != nil {
+			return nil, err
+		}
+		plain, err := ctx.DecryptRTP(dst, data, header)
+		if err == nil {
+			policy.rtpPackets++
+		}
+		return plain, err
 	})
 }
 
 func (r *srtpReceiver) DecryptRTCP(dst, encrypted []byte, header *rtcp.Header) ([]byte, error) {
 	return r.decrypt(encrypted, func(ctx *srtp.Context, data []byte) ([]byte, error) {
-		return ctx.DecryptRTCP(dst, data, header)
+		policy := r.policy(ctx)
+		if err := policy.checkRTCP(); err != nil {
+			return nil, err
+		}
+		plain, err := ctx.DecryptRTCP(dst, data, header)
+		if err == nil {
+			policy.rtcpPackets++
+		}
+		return plain, err
 	})
 }
 
