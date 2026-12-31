@@ -164,7 +164,7 @@ func (b *Bridge) AddAudioMedia(m *BridgeAudioMedia) error {
 		mprops := m.ReaderProps
 
 		err := func() error {
-			if origProps.Codec != mprops.Codec {
+			if !origProps.Codec.Matches(mprops.Codec) {
 				return fmt.Errorf("no transcoding supported in bridge codec1=%+v codec2=%+v", origProps.Codec, mprops.Codec)
 			}
 			return nil

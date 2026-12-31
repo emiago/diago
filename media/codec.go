@@ -20,9 +20,11 @@ var (
 	CodecAudioAlaw = Codec{PayloadType: 8, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "pcma"}
 	// G.722 uses an 8000 Hz RTP clock despite its 16000 Hz audio sample rate.
 	CodecAudioG722          = Codec{PayloadType: 9, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "g722"}
-	CodecAudioG729          = Codec{PayloadType: 18, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "g729"}
-	CodecAudioOpus          = Codec{PayloadType: 96, SampleRate: 48000, SampleDur: 20 * time.Millisecond, NumChannels: 2, Name: "opus"}
-	CodecTelephoneEvent8000 = Codec{PayloadType: 101, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "telephone-event"}
+	CodecAudioG729          = Codec{PayloadType: 18, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "g729", FMTPMatcher: matchG729FMTP}
+	CodecAudioOpus          = Codec{PayloadType: 96, SampleRate: 48000, SampleDur: 20 * time.Millisecond, NumChannels: 2, Name: "opus", FMTPMatcher: matchAnyFMTP}
+	CodecAudioAMR           = Codec{PayloadType: 97, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "amr", FMTPMatcher: matchAMRFMTP}
+	CodecAudioAMRWB         = Codec{PayloadType: 98, SampleRate: 16000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "amr-wb", FMTPMatcher: matchAMRFMTP}
+	CodecTelephoneEvent8000 = Codec{PayloadType: 101, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "telephone-event", FMTPMatcher: matchAnyFMTP}
 	// CodecComfortNoise8000 describes the static RFC 3389 comfort-noise payload.
 	// It is an auxiliary RTP format and is not included in default SDP offers.
 	CodecComfortNoise8000 = Codec{PayloadType: 13, SampleRate: 8000, NumChannels: 1, Name: "cn"}
@@ -37,6 +39,9 @@ type Codec struct {
 
 	// FMTP holds the format-specific SDP parameters without the payload type.
 	FMTP string
+
+	// FMTPMatcher reports whether two sets of format parameters are compatible.
+	FMTPMatcher func(fmtp, other string) bool
 
 	payloadTypeRecv *uint8 // Only set for asymmetric negotiated payload mappings.
 }
@@ -63,9 +68,41 @@ func (c Codec) negotiatePayloadType(remote Codec, answerer bool) Codec {
 	return c
 }
 
-// Matches compares codec identity independently of payload type and packet duration.
+// Matches compares codec identity and uses the receiver's FMTP matcher when
+// set, with the other codec's matcher as fallback. When both matchers are nil,
+// only empty FMTP values match.
 func (c Codec) Matches(other Codec) bool {
-	return strings.EqualFold(c.Name, other.Name) && c.SampleRate == other.SampleRate && c.NumChannels == other.NumChannels
+	if !strings.EqualFold(c.Name, other.Name) || c.SampleRate != other.SampleRate || c.NumChannels != other.NumChannels {
+		return false
+	}
+	if c.FMTPMatcher != nil {
+		return c.FMTPMatcher(c.FMTP, other.FMTP)
+	}
+	if other.FMTPMatcher != nil {
+		return other.FMTPMatcher(other.FMTP, c.FMTP)
+	}
+	return c.FMTP == "" && other.FMTP == ""
+}
+
+// Opus preferences and telephone-event ranges can vary within one RTP payload format.
+func matchAnyFMTP(_, _ string) bool { return true }
+
+func matchAMRFMTP(fmtp, other string) bool {
+	return fmtpValue(fmtp, "octet-align", "0") == fmtpValue(other, "octet-align", "0")
+}
+
+func matchG729FMTP(fmtp, other string) bool {
+	return strings.EqualFold(fmtpValue(fmtp, "annexb", "yes"), fmtpValue(other, "annexb", "yes"))
+}
+
+func fmtpValue(fmtp, name, defaultValue string) string {
+	for param := range strings.SplitSeq(fmtp, ";") {
+		key, value, ok := strings.Cut(param, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(key), name) {
+			return strings.TrimSpace(value)
+		}
+	}
+	return defaultValue
 }
 
 func (c *Codec) String() string {

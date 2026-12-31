@@ -970,7 +970,7 @@ func commonWebRTCCodecs(remote, local []Codec) []Codec {
 	common := make([]Codec, 0, len(remote))
 	for _, rc := range remote {
 		for _, lc := range local {
-			if !strings.EqualFold(rc.Name, lc.Name) || rc.SampleRate != lc.SampleRate || rc.NumChannels != lc.NumChannels {
+			if !lc.Matches(rc) {
 				continue
 			}
 			// The answer must echo the offer's payload type. Keep local packet

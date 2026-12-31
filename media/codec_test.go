@@ -4,11 +4,64 @@
 package media
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestCodecFMTPMatcher(t *testing.T) {
+	t.Run("AMR defaults to bandwidth-efficient packing", func(t *testing.T) {
+		remote := Codec{Name: "AMR", SampleRate: 8000, NumChannels: 1, FMTP: "mode-set=0,3; octet-align=0"}
+		require.True(t, CodecAudioAMR.Matches(remote))
+		remote.FMTP = "octet-align=1"
+		require.False(t, CodecAudioAMR.Matches(remote))
+	})
+	t.Run("G729 defaults to Annex B enabled", func(t *testing.T) {
+		remote := Codec{Name: "G729", SampleRate: 8000, NumChannels: 1, FMTP: "annexb=yes"}
+		require.True(t, CodecAudioG729.Matches(remote))
+		remote.FMTP = "annexb=no"
+		require.False(t, CodecAudioG729.Matches(remote))
+	})
+	t.Run("FMTP requires a callback", func(t *testing.T) {
+		left := Codec{Name: "x-framed", FMTP: "framing=a"}
+		right := left
+		require.False(t, left.Matches(right))
+		left.FMTP, right.FMTP = "", ""
+		require.True(t, left.Matches(right))
+	})
+	t.Run("one callback compares both values", func(t *testing.T) {
+		left := Codec{Name: "x-framed", FMTP: "framing=a"}
+		right := left
+		right.FMTPMatcher = func(fmtp, other string) bool {
+			return strings.TrimPrefix(fmtp, "framing=") == strings.TrimPrefix(other, "framing=")
+		}
+
+		left.FMTP = "a"
+		require.True(t, left.Matches(right))
+		require.True(t, right.Matches(left))
+		right.FMTP = "framing=b"
+		require.False(t, left.Matches(right))
+		require.False(t, right.Matches(left))
+
+		left.FMTPMatcher = matchAnyFMTP
+		require.True(t, left.Matches(right))
+		require.False(t, right.Matches(left))
+	})
+}
+
+func requireCodecsEqual(t *testing.T, want, got []Codec) {
+	t.Helper()
+	require.Len(t, got, len(want))
+	for i, expected := range want {
+		actual := got[i]
+		require.Equal(t, expected.FMTPMatcher == nil, actual.FMTPMatcher == nil)
+		expected.FMTPMatcher = nil
+		actual.FMTPMatcher = nil
+		require.Equal(t, expected, actual)
+	}
+}
 
 func TestCodecsFromSDPReadFormatParameters(t *testing.T) {
 	formats := []string{"99", "9", "18", "0", "8", "101", "110"}
@@ -36,7 +89,8 @@ func TestCodecsFromSDPReadFormatParameters(t *testing.T) {
 	want[3].FMTP = "test=pcmu"
 	want[4].FMTP = "test=pcma"
 	want[5].FMTP = "0-15"
-	require.Equal(t, want, codecs[:n])
+	want[5].FMTPMatcher = nil
+	requireCodecsEqual(t, want, codecs[:n])
 }
 
 func TestCodecsFromSDPReadErrors(t *testing.T) {
@@ -46,15 +100,13 @@ func TestCodecsFromSDPReadErrors(t *testing.T) {
 		"rtpmap:100 ", "rtpmap:101 broken", "rtpmap:102 opus/bad/2",
 	}, codecs)
 	require.Error(t, err)
-	require.Equal(t, 1, n)
-	require.Equal(t, CodecAudioG729, codecs[0])
+	requireCodecsEqual(t, []Codec{CodecAudioG729}, codecs[:n])
 }
 
 func TestCodecStaticPayloadTypes(t *testing.T) {
 	for _, want := range []Codec{CodecAudioG722, CodecAudioG729} {
 		codec, err := CodecAudioFromPayloadType(want.PayloadType)
 		require.NoError(t, err)
-		require.Equal(t, want, codec)
-		require.Equal(t, want, CodecFromPayloadType(want.PayloadType))
+		requireCodecsEqual(t, []Codec{want, want}, []Codec{codec, CodecFromPayloadType(want.PayloadType)})
 	}
 }
