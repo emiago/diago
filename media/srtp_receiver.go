@@ -4,6 +4,8 @@ package media
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"errors"
 	"sync"
 	"time"
 
@@ -17,43 +19,52 @@ const (
 	srtpRekeyPendingPeriod = 32 * time.Second
 )
 
+type sdesKeyID [sha256.Size]byte
+
 // srtpReceiver shares receive-key updates with readers on forked sessions.
 type srtpReceiver struct {
 	mu            sync.Mutex
 	current       *srtp.Context
-	currentKey    string
+	currentKey    sdesKeyID
 	pending       *srtp.Context
-	pendingKey    string
+	pendingKey    sdesKeyID
 	pendingUntil  time.Time
 	previous      *srtp.Context
 	previousUntil time.Time
+	retiredKeys   map[sdesKeyID]struct{}
 }
 
 func newSRTPReceiver(ctx *srtp.Context) *srtpReceiver {
 	return &srtpReceiver{current: ctx}
 }
 
-func (r *srtpReceiver) rekey(ctx *srtp.Context, key string) {
+// updateKey serializes negotiation with receive-side key promotion.
+func (r *srtpReceiver) updateKey(ctx *srtp.Context, key sdesKeyID, addressChanged bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now()
+	r.expire(now)
+	if _, retired := r.retiredKeys[key]; retired {
+		return errors.New("SDES key was already retired")
+	}
+	if key == r.currentKey || (r.pending != nil && key == r.pendingKey) {
+		if addressChanged {
+			return errors.New("SDES address change requires a new key")
+		}
+		return nil
+	}
 	r.pending, r.pendingKey = ctx, key
-	r.pendingUntil = time.Now().Add(srtpRekeyPendingPeriod)
+	r.pendingUntil = now.Add(srtpRekeyPendingPeriod)
+	return nil
 }
 
 func (r *srtpReceiver) expire(now time.Time) {
 	if r.pending != nil && !now.Before(r.pendingUntil) {
-		r.pending, r.pendingKey = nil, ""
+		r.pending = nil
 	}
 	if r.previous != nil && !now.Before(r.previousUntil) {
 		r.previous = nil
 	}
-}
-
-func (r *srtpReceiver) hasKey(key string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.expire(time.Now())
-	return r.currentKey == key || (r.pending != nil && r.pendingKey == key)
 }
 
 func (r *srtpReceiver) DecryptRTP(dst, encrypted []byte, header *rtp.Header) ([]byte, error) {
@@ -85,9 +96,13 @@ func (r *srtpReceiver) decrypt(encrypted []byte, decrypt func(*srtp.Context, []b
 		candidateInput := bytes.Clone(saved)
 		candidate, candidateErr := decrypt(r.pending, candidateInput)
 		if candidateErr == nil {
+			if r.retiredKeys == nil {
+				r.retiredKeys = make(map[sdesKeyID]struct{})
+			}
+			r.retiredKeys[r.currentKey] = struct{}{}
 			r.previous, r.previousUntil = r.current, time.Now().Add(srtpRekeyGracePeriod)
 			r.current, r.currentKey = r.pending, r.pendingKey
-			r.pending, r.pendingKey = nil, ""
+			r.pending = nil
 			return candidate, nil
 		}
 	}

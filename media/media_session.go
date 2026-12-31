@@ -5,6 +5,7 @@ package media
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -594,11 +595,12 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 	s.mode = negotiateMediaDirection(mode, s.Mode)
 
 	// Commit receive-key changes only after validating the offer.
-	remoteTag, remoteKey := 0, ""
+	var remoteTag int
+	var remoteKey sdesKeyID
 	var remoteContext *srtp.Context
 	for _, v := range attrs {
 		if strings.HasPrefix(v, "crypto:") {
-			vals := strings.Split(v, " ")
+			vals := strings.Fields(v)
 			if len(vals) < 3 {
 				return fmt.Errorf("sdp: bad crypto attribute attr=%q", v)
 			}
@@ -621,44 +623,29 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 				continue
 			}
 
-			inline := strings.TrimPrefix(vals[2], "inline:")
-			remoteTag, remoteKey = tag, inline
-			if s.remoteCtxSRTP != nil && s.remoteCtxSRTP.hasKey(inline) {
-				if !s.Raddr.IP.Equal(remoteAddr.IP) || s.Raddr.Port != remoteAddr.Port {
-					return fmt.Errorf("SDES address change requires a new key")
-				}
-				break
-			}
-
-			keyBytes, err := base64.StdEncoding.DecodeString(inline)
+			keyParam, err := parseSDESKeyParam(vals[2], profile)
 			if err != nil {
-				return fmt.Errorf("failed to decode SDES key: %v", err)
+				return err
 			}
-			if len(keyBytes) != 30 {
-				return fmt.Errorf("expected 30-byte key, got %d", len(keyBytes))
-			}
-			// Split into master key (16 bytes) and master salt (14 bytes)
-			masterKey := keyBytes[:16]
-			masterSalt := keyBytes[16:]
-
-			ctx, err := srtp.CreateContext(masterKey, masterSalt, profile)
+			keySalt := append(keyParam.masterKey, keyParam.masterSalt...)
+			remoteTag, remoteKey = tag, sha256.Sum256(keySalt)
+			remoteContext, err = srtp.CreateContext(keyParam.masterKey, keyParam.masterSalt, profile)
 			if err != nil {
-				return fmt.Errorf("CreateContext failed: %v", err)
+				return fmt.Errorf("CreateContext failed: %w", err)
 			}
-			remoteContext = ctx
 
 			break
 		}
 
 	}
 
-	if secureRequest && remoteKey == "" {
+	if secureRequest && remoteContext == nil {
 		return fmt.Errorf("remote requested secure RTP, but no context is created proto=%s", md.Proto)
 	}
-	s.SetRemoteAddr(&remoteAddr)
 
 	// Check for DTLS
 	if len(s.DTLSConf.Certificates) > 0 || s.SecureRTP == 2 {
+		s.SetRemoteAddr(&remoteAddr)
 		setup := ""
 		fingerprints := make([]DTLSFingerprint, 0, 1) // at least must be 1
 		for _, v := range attrs {
@@ -781,22 +768,23 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 	// Offerer path: we called LocalSDP() before RemoteSDP(), so localCtxSRTP
 	// may already be set. If the remote answer has no crypto, clear it to
 	// avoid sending encrypted RTP to a peer expecting plaintext.
-	if s.localCtxSRTP != nil && remoteKey == "" && !secureRequest {
+	if s.localCtxSRTP != nil && remoteContext == nil && !secureRequest {
 		s.localCtxSRTP = nil
 		s.localSDES = sdesInline{}
 	}
 
-	if remoteKey != "" {
-		if remoteContext != nil {
-			if s.remoteCtxSRTP == nil {
-				s.remoteCtxSRTP = newSRTPReceiver(remoteContext)
-				s.remoteCtxSRTP.currentKey = remoteKey
-			} else {
-				s.remoteCtxSRTP.rekey(remoteContext, remoteKey)
+	if remoteContext != nil {
+		if s.remoteCtxSRTP == nil {
+			s.remoteCtxSRTP = &srtpReceiver{current: remoteContext, currentKey: remoteKey}
+		} else {
+			addressChanged := !s.Raddr.IP.Equal(remoteAddr.IP) || s.Raddr.Port != remoteAddr.Port
+			if err := s.remoteCtxSRTP.updateKey(remoteContext, remoteKey, addressChanged); err != nil {
+				return err
 			}
 		}
 		s.srtpRemoteTag = remoteTag
 	}
+	s.SetRemoteAddr(&remoteAddr)
 	return nil
 }
 

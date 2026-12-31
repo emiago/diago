@@ -735,6 +735,10 @@ func TestMediaSessionSDESRekey(t *testing.T) {
 	require.Error(t, err, "the previous key must expire after the grace period")
 	check(latest, 21)
 
+	retired := refresh.Fork()
+	require.ErrorContains(t, retired.RemoteSDP(next.LocalSDP(false), false), "already retired")
+	require.Nil(t, receiver.remoteCtxSRTP.pending)
+
 	rejected := refresh.Fork()
 	require.Error(t, rejected.RemoteSDP(bytes.ReplaceAll(offer, []byte("inline:"), []byte("inline:!")), false))
 	check(latest, 22)

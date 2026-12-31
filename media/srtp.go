@@ -4,10 +4,52 @@
 package media
 
 import (
+	"encoding/base64"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/pion/srtp/v3"
 )
+
+type sdesKeyParam struct {
+	masterKey  []byte
+	masterSalt []byte
+}
+
+func parseSDESKeyParam(value string, profile srtp.ProtectionProfile) (sdesKeyParam, error) {
+	if strings.Contains(value, ";") {
+		return sdesKeyParam{}, fmt.Errorf("multiple SDES keys are not supported")
+	}
+
+	method, keyInfo, ok := strings.Cut(value, ":")
+	if !ok || !strings.EqualFold(method, "inline") {
+		return sdesKeyParam{}, errors.New("unsupported SDES key method")
+	}
+
+	keySalt, err := base64.StdEncoding.DecodeString(keyInfo)
+	if err != nil {
+		return sdesKeyParam{}, fmt.Errorf("failed to decode SDES key: %w", err)
+	}
+
+	keyLen, err := profile.KeyLen()
+	if err != nil {
+		return sdesKeyParam{}, fmt.Errorf("failed to get SDES key length: %w", err)
+	}
+	saltLen, err := profile.SaltLen()
+	if err != nil {
+		return sdesKeyParam{}, fmt.Errorf("failed to get SDES salt length: %w", err)
+	}
+	if len(keySalt) != keyLen+saltLen {
+		return sdesKeyParam{}, fmt.Errorf("expected %d-byte key and salt, got %d", keyLen+saltLen, len(keySalt))
+	}
+
+	param := sdesKeyParam{
+		masterKey:  keySalt[:keyLen],
+		masterSalt: keySalt[keyLen:],
+	}
+	return param, nil
+}
 
 const (
 	SRTPProfileAes128CmHmacSha1_80 uint16 = uint16(srtp.ProtectionProfileAes128CmHmacSha1_80)
