@@ -219,6 +219,28 @@ func TestMediaSessionUpdateCodec(t *testing.T) {
 	assert.Equal(t, []Codec{}, m.filterCodecs)
 }
 
+func TestMediaSessionAMROctetAlignment(t *testing.T) {
+	bandwidthEfficient := CodecAudioAMRWB
+	bandwidthEfficient.PayloadType = 118
+	bandwidthEfficient.FMTP = "octet-align=0"
+	octetAligned := bandwidthEfficient
+	octetAligned.PayloadType = 119
+	octetAligned.FMTP = "octet-align=1"
+	sess := &MediaSession{
+		Codecs: []Codec{bandwidthEfficient, octetAligned},
+		Laddr:  net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234},
+		Mode:   sdp.ModeSendrecv,
+	}
+	offer := []byte("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+		"m=audio 5678 RTP/AVP 98\r\na=rtpmap:98 AMR-WB/16000\r\na=fmtp:98 max-red=0; octet-align = 1\r\na=sendrecv\r\n")
+	require.NoError(t, sess.RemoteSDP(offer, false))
+	require.Len(t, sess.CommonCodecs(), 1)
+	codec := sess.CommonCodecs()[0]
+	require.True(t, octetAligned.Matches(codec))
+	require.Equal(t, uint8(98), codec.PayloadType)
+	require.Contains(t, string(sess.LocalSDP(true)), "a=fmtp:98 octet-align=1\r\n")
+}
+
 func TestMediaSessionDynamicOpusPayload(t *testing.T) {
 	previousOrder := SDPCodecPreferLocalOrder
 	t.Cleanup(func() { SDPCodecPreferLocalOrder = previousOrder })
@@ -246,7 +268,7 @@ func TestMediaSessionDynamicOpusPayload(t *testing.T) {
 			offer := "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 5678 RTP/AVP 127\r\na=rtpmap:127 OPUS/48000/2\r\na=fmtp:127 useinbandfec=1; minptime=10\r\na=sendrecv\r\n"
 			require.NoError(t, sess.RemoteSDP([]byte(offer), tt.offerer))
 			require.Equal(t, uint8(127), CodecAudioFromSession(sess).PayloadType)
-			require.Equal(t, []Codec{CodecAudioOpus}, sess.Codecs)
+			requireCodecsEqual(t, []Codec{CodecAudioOpus}, sess.Codecs)
 			require.Equal(t, receivePT, sess.CommonCodecs()[0].PayloadTypeRecv())
 			require.Equal(t, "useinbandfec=1; minptime=10", sess.CommonCodecs()[0].FMTP)
 			if !tt.offerer {
@@ -312,13 +334,9 @@ a=sendrecv`
 	err := m.RemoteSDP([]byte(sd), false)
 	require.NoError(t, err)
 
-	require.Len(t, m.filterCodecs, 4)
-	assert.Equal(t, CodecAudioUlaw, m.filterCodecs[0])
-	assert.Equal(t, CodecAudioAlaw, m.filterCodecs[1])
-	assert.Equal(t, CodecAudioOpus, m.filterCodecs[2])
 	wantEvent := CodecTelephoneEvent8000
 	wantEvent.FMTP = "0-16"
-	assert.Equal(t, wantEvent, m.filterCodecs[3])
+	requireCodecsEqual(t, []Codec{CodecAudioUlaw, CodecAudioAlaw, CodecAudioOpus, wantEvent}, m.filterCodecs)
 
 	lsdp := m.LocalSDP(true)
 	lsd := sdp.SessionDescription{}
@@ -347,10 +365,7 @@ a=sendrecv`
 		err = m.RemoteSDP([]byte(sd), false)
 		require.NoError(t, err)
 
-		require.Len(t, m.filterCodecs, 3)
-		assert.Equal(t, CodecAudioUlaw, m.filterCodecs[0])
-		assert.Equal(t, CodecAudioOpus, m.filterCodecs[1])
-		assert.Equal(t, wantEvent, m.filterCodecs[2])
+		requireCodecsEqual(t, []Codec{CodecAudioUlaw, CodecAudioOpus, wantEvent}, m.filterCodecs)
 	}
 }
 
