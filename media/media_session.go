@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -99,7 +100,8 @@ func logRTPWrite(m *MediaSession, p *rtp.Packet) {
 	}
 
 	laddr := m.Laddr.String()
-	raddr := m.Raddr.String()
+	remoteRTP := m.remoteRTPAddr()
+	raddr := remoteRTP.String()
 	if rtpTracer != nil {
 		rtpTracer.RTPTraceWrite(laddr, raddr, p)
 		return
@@ -111,8 +113,9 @@ func logRTPWrite(m *MediaSession, p *rtp.Packet) {
 func logRTCPRead(m *MediaSession, pkts []rtcp.Packet) {
 	if RTCPDebug {
 		laddr := m.rtcpConn.LocalAddr()
+		rtcpRaddr := m.remoteRTCPAddr()
 		for _, p := range pkts {
-			DefaultLogger().Debug(fmt.Sprintf("RTCP read %s < %s:\n%s", laddr.String(), m.rtcpRaddr.String(), StringRTCP(p)))
+			DefaultLogger().Debug(fmt.Sprintf("RTCP read %s < %s:\n%s", laddr.String(), rtcpRaddr.String(), StringRTCP(p)))
 		}
 	}
 }
@@ -120,7 +123,8 @@ func logRTCPRead(m *MediaSession, pkts []rtcp.Packet) {
 func logRTCPWrite(m *MediaSession, p rtcp.Packet) {
 	if RTCPDebug {
 		laddr := m.rtcpConn.LocalAddr()
-		DefaultLogger().Debug(fmt.Sprintf("RTCP write %s > %s:\n%s", laddr.String(), m.rtcpRaddr.String(), StringRTCP(p)))
+		rtcpRaddr := m.remoteRTCPAddr()
+		DefaultLogger().Debug(fmt.Sprintf("RTCP write %s > %s:\n%s", laddr.String(), rtcpRaddr.String(), StringRTCP(p)))
 	}
 }
 
@@ -171,6 +175,7 @@ type MediaSession struct {
 
 	rtpConn     net.PacketConn
 	rtcpConn    net.PacketConn
+	remoteMU    sync.RWMutex // protects Raddr and rtcpRaddr
 	rtcpRaddr   net.UDPAddr
 	writeRTPBuf []byte
 
@@ -343,8 +348,10 @@ func (s *MediaSession) Fork() *MediaSession {
 		DTLSConf:       s.DTLSConf,
 	}
 	if s.SecureRTP == 1 {
+		s.remoteMU.RLock()
+		cp.Raddr, cp.remoteProto, cp.rtcpRaddr = s.Raddr, s.remoteProto, s.rtcpRaddr
+		s.remoteMU.RUnlock()
 		cp.SecureRTP, cp.SRTPAlg = s.SecureRTP, s.SRTPAlg
-		cp.Raddr, cp.remoteProto = s.Raddr, s.remoteProto
 		cp.localCtxSRTP, cp.localSDES = s.localCtxSRTP, s.localSDES
 		cp.remoteCtxSRTP = s.remoteCtxSRTP
 		cp.srtpRemoteTag = s.srtpRemoteTag
@@ -366,14 +373,27 @@ func (s *MediaSession) Close() error {
 }
 
 // SetRemoteAddr is helper to set Raddr and rtcp address.
-// It is not thread safe
 func (s *MediaSession) SetRemoteAddr(raddr *net.UDPAddr) {
+	s.remoteMU.Lock()
+	defer s.remoteMU.Unlock()
 	s.Raddr = *raddr
 	s.rtcpRaddr = net.UDPAddr{
 		IP:   raddr.IP,
 		Port: raddr.Port + 1,
 		Zone: raddr.Zone,
 	}
+}
+
+func (s *MediaSession) remoteRTPAddr() net.UDPAddr {
+	s.remoteMU.RLock()
+	defer s.remoteMU.RUnlock()
+	return s.Raddr
+}
+
+func (s *MediaSession) remoteRTCPAddr() net.UDPAddr {
+	s.remoteMU.RLock()
+	defer s.remoteMU.RUnlock()
+	return s.rtcpRaddr
 }
 
 // LocalSDP generates an offer when answered is false, or an answer when true.
@@ -401,7 +421,7 @@ func (s *MediaSession) LocalSDP(answered bool) []byte {
 	if s.SecureRTP == 1 {
 		// RFC 4568/8643: only include crypto when offering (no remote SDP yet)
 		// or when the peer actually offered SRTP
-		if s.Raddr.IP == nil || s.remoteCtxSRTP != nil {
+		if s.remoteRTPAddr().IP == nil || s.remoteCtxSRTP != nil {
 			err := func() error {
 				if s.localCtxSRTP != nil {
 					localSDES = s.localSDES
@@ -454,7 +474,7 @@ func (s *MediaSession) LocalSDP(answered bool) []byte {
 			setup:        "active",
 			fingerprints: make([]DTLSFingerprint, len(s.DTLSConf.Certificates)),
 		}
-		if s.Raddr.IP != nil {
+		if s.remoteRTPAddr().IP != nil {
 			// We do have remote IP, so probably we are server
 			//  lets be then passive roll
 			dtlsSet.setup = "passive"
@@ -462,7 +482,7 @@ func (s *MediaSession) LocalSDP(answered bool) []byte {
 
 		// Allow overriding
 		if s.DTLSConf.SDPSetupRole != nil {
-			dtlsSet.setup = s.DTLSConf.SDPSetupRole(s.Raddr.IP != nil)
+			dtlsSet.setup = s.DTLSConf.SDPSetupRole(s.remoteRTPAddr().IP != nil)
 		}
 		// DTLS
 		// This is only needed for self signed certificates?
@@ -624,7 +644,8 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 			inline := strings.TrimPrefix(vals[2], "inline:")
 			remoteTag, remoteKey = tag, inline
 			if s.remoteCtxSRTP != nil && s.remoteCtxSRTP.hasKey(inline) {
-				if !s.Raddr.IP.Equal(remoteAddr.IP) || s.Raddr.Port != remoteAddr.Port {
+				current := s.remoteRTPAddr()
+				if !current.IP.Equal(remoteAddr.IP) || current.Port != remoteAddr.Port {
 					return fmt.Errorf("SDES address change requires a new key")
 				}
 				break
@@ -696,7 +717,8 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 			// if s.dtlsConn == nil {
 			// 	panic("No dtls connection")
 			// }
-			s.dtlsConn, err = dtls.Client(s.rtpConn, &s.Raddr, dtlsConf)
+			raddr := s.remoteRTPAddr()
+			s.dtlsConn, err = dtls.Client(s.rtpConn, &raddr, dtlsConf)
 			if err != nil {
 				return fmt.Errorf("failed to setup dlts client conn: %w", err)
 			}
@@ -704,7 +726,8 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 		case "active":
 			role = "server"
 			// we are server as remote wants to be client
-			s.dtlsConn, err = dtls.Server(s.rtpConn, &s.Raddr, dtlsConf)
+			raddr := s.remoteRTPAddr()
+			s.dtlsConn, err = dtls.Server(s.rtpConn, &raddr, dtlsConf)
 			if err != nil {
 				return fmt.Errorf("failed to setup dlts server conn: %w", err)
 			}
@@ -957,24 +980,27 @@ func (m *MediaSession) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 	m.ReadRTPFromAddr = from
 
 	// Handle NAT
-	if m.RTPNAT == 1 && from.String() != m.Raddr.String() {
-		// Moving this to RTP session could have simplify validation (sequence tracking), but for now here is more easier to maintain
-		func() {
-			// Make sure it is valid pkt
-			if pkt.Version != 2 {
-				return
-			}
+	if m.RTPNAT == 1 {
+		negotiatedRTP := m.remoteRTPAddr()
+		if from.String() != negotiatedRTP.String() {
+			// Moving this to RTP session could have simplify validation (sequence tracking), but for now here is more easier to maintain
+			func() {
+				// Make sure it is valid pkt
+				if pkt.Version != 2 {
+					return
+				}
 
-			fromAddr, ok := from.(*net.UDPAddr)
-			if !ok {
-				return
-			}
+				fromAddr, ok := from.(*net.UDPAddr)
+				if !ok {
+					return
+				}
 
-			if m.learnedRTPFrom.CompareAndSwap(nil, fromAddr) {
-				// Allow only first swap, rest is ignored
-				DefaultLogger().Debug("RTP NAT switch to new source", "addr", from.String())
-			}
-		}()
+				if m.learnedRTPFrom.CompareAndSwap(nil, fromAddr) {
+					// Allow only first swap, rest is ignored
+					DefaultLogger().Debug("RTP NAT switch to new source", "addr", from.String())
+				}
+			}()
+		}
 	}
 
 	if m.mode == sdp.ModeSendonly {
@@ -1029,7 +1055,8 @@ func (m *MediaSession) readRTPParsed() (rtp.Packet, error) {
 		return p, err
 	}
 
-	logRTPRead(m, &m.Raddr, &p)
+	raddr := m.remoteRTPAddr()
+	logRTPRead(m, &raddr, &p)
 	return p, err
 }
 
@@ -1076,25 +1103,28 @@ func (m *MediaSession) ReadRTCP(buf []byte, pkts []rtcp.Packet) (n int, err erro
 		return 0, err
 	}
 
-	if m.RTPNAT == 1 && from.String() != m.rtcpRaddr.String() {
-		func() {
-			fromAddr, ok := from.(*net.UDPAddr)
-			if !ok {
-				return
-			}
-			rtcpA := m.learnedRTCPFrom.Load()
-			if rtcpA != nil {
-				// learned
-				return
-			}
-			rtpA := m.learnedRTPFrom.Load()
+	if m.RTPNAT == 1 {
+		negotiatedRTCP := m.remoteRTCPAddr()
+		if from.String() != negotiatedRTCP.String() {
+			func() {
+				fromAddr, ok := from.(*net.UDPAddr)
+				if !ok {
+					return
+				}
+				rtcpA := m.learnedRTCPFrom.Load()
+				if rtcpA != nil {
+					// learned
+					return
+				}
+				rtpA := m.learnedRTPFrom.Load()
 
-			// Switch RTCP if RTP switched?
-			if rtpA != nil {
-				DefaultLogger().Debug("RTCP New Source Learned", "addr", from.String())
-				m.learnedRTCPFrom.Store(fromAddr)
-			}
-		}()
+				// Switch RTCP if RTP switched?
+				if rtpA != nil {
+					DefaultLogger().Debug("RTCP New Source Learned", "addr", from.String())
+					m.learnedRTCPFrom.Store(fromAddr)
+				}
+			}()
+		}
 	}
 	m.readRTCPFromAddr = from
 
@@ -1164,12 +1194,12 @@ func (m *MediaSession) getWriteBuf() []byte {
 }
 
 func (m *MediaSession) WriteRTPRaw(data []byte) (n int, err error) {
-	addr := &m.Raddr
+	addr := m.remoteRTPAddr()
 	if m.RTPNAT == RTPNATSymetric || m.RTPNAT == RTPNATFollow {
-		addr = m.rtpRaddrLearned()
+		addr = *m.rtpRaddrLearned()
 	}
 
-	n, err = m.rtpConn.WriteTo(data, addr)
+	n, err = m.rtpConn.WriteTo(data, &addr)
 	return
 }
 
@@ -1178,7 +1208,8 @@ func (m *MediaSession) rtpRaddrLearned() *net.UDPAddr {
 	if a := m.learnedRTPFrom.Load(); a != nil {
 		return a
 	}
-	return &m.Raddr
+	addr := m.remoteRTPAddr()
+	return &addr
 }
 
 // rtcpRaddrLearned is where RTCP goes when latching: the learned source, or the RTCP address before one is learned.
@@ -1186,7 +1217,8 @@ func (m *MediaSession) rtcpRaddrLearned() *net.UDPAddr {
 	if a := m.learnedRTCPFrom.Load(); a != nil {
 		return a
 	}
-	return &m.rtcpRaddr
+	addr := m.remoteRTCPAddr()
+	return &addr
 }
 
 func (m *MediaSession) WriteRTCP(p rtcp.Packet) error {
@@ -1248,12 +1280,12 @@ func (m *MediaSession) WriteRTCPs(pkts []rtcp.Packet) error {
 }
 
 func (m *MediaSession) WriteRTCPRaw(data []byte) (int, error) {
-	addr := &m.rtcpRaddr
+	addr := m.remoteRTCPAddr()
 	if m.RTPNAT == RTPNATSymetric || m.RTPNAT == RTPNATFollow {
-		addr = m.rtcpRaddrLearned()
+		addr = *m.rtcpRaddrLearned()
 	}
 
-	n, err := m.rtcpConn.WriteTo(data, addr)
+	n, err := m.rtcpConn.WriteTo(data, &addr)
 	return n, err
 }
 

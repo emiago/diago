@@ -171,7 +171,7 @@ func (s *RTPSession) Fork(sess *MediaSession) *RTPSession {
 	fork.sourceLock = s.sourceLock
 	// RTPNATFollow state is not carried: the forked media session has learned nothing yet,
 	// so it latches again, as after any new offer/answer (RFC 7362 Section 4).
-	if udpAddrEqual(s.Sess.Laddr, sess.Laddr) && udpAddrEqual(s.Sess.Raddr, sess.Raddr) {
+	if udpAddrEqual(s.Sess.Laddr, sess.Laddr) && udpAddrEqual(s.Sess.remoteRTPAddr(), sess.remoteRTPAddr()) {
 		fork.sourceLockPackets = s.sourceLockPackets
 		if s.sourceLockAddr != nil {
 			addr := *s.sourceLockAddr
@@ -552,7 +552,8 @@ func (s *RTPSession) WriteStats() RTPWriteStats {
 // Monitor starts reading RTCP and monitoring media quality
 func (s *RTPSession) Monitor() error {
 	sess := s.Sess
-	if sess.Raddr.IP == nil || sess.rtcpRaddr.IP == nil {
+	raddr, rtcpRaddr := sess.remoteRTPAddr(), sess.remoteRTCPAddr()
+	if raddr.IP == nil || rtcpRaddr.IP == nil {
 		return fmt.Errorf("raddr of RTP is not present. You must call this after RemoteSDP is parsed")
 	}
 	if err := s.startMonitor(1); err != nil {
@@ -585,7 +586,8 @@ func (s *RTPSession) Monitor() error {
 // MUST Be called after session REMOTE SDP is parsed
 func (s *RTPSession) MonitorBackground() error {
 	sess := s.Sess
-	if sess.Raddr.IP == nil || sess.rtcpRaddr.IP == nil {
+	raddr, rtcpRaddr := sess.remoteRTPAddr(), sess.remoteRTCPAddr()
+	if raddr.IP == nil || rtcpRaddr.IP == nil {
 		return fmt.Errorf("raddr of RTP is not present. Is RemoteSDP called. Monitor RTP Session failed")
 	}
 
@@ -615,7 +617,7 @@ func (s *RTPSession) MonitorBackground() error {
 
 	go func() {
 		defer s.monitorWG.Done()
-		log.Debug("RTCP writer started", "raddr", sess.rtcpRaddr.String())
+		log.Debug("RTCP writer started", "raddr", (&rtcpRaddr).String())
 		for {
 			var now time.Time
 			select {
